@@ -1,4 +1,4 @@
-import {labs, starter} from './labs.js?v=3';
+import {snake, starter} from './programs.js?v=1';
 import {Compiler, Runner, bindCanvasInput} from './emscripten-adapter.js?v=8';
 import {snapshot, sameSnapshot, validSnapshot, needsBackup, copySource} from './backup.js?v=5';
 import {OutputMirror} from './output-mirror.js?v=9';
@@ -6,19 +6,41 @@ import {OutputMirror} from './output-mirror.js?v=9';
 const $ = id => document.getElementById(id);
 const compiler = new Compiler();
 const custom = {id:'custom',title:'My program',group:'Your workspace',description:'A blank canvas for your own C or C++ ideas.',page:null,code:starter,exercise:'Write your own C or C++ program, or open an existing source file.',notes:['A single source file is compiled with the included C/C++ standard library and graphics headers.']};
-const allLabs = [...labs, custom];
-let current = custom, libraryVisible = false;
+let current = custom, catalog, focusBeforeLibrary;
 let runner, runToken=0, busy=false, active=false, saveTimer, toastTimer, errorLines=[];
 let outputWidth=500,outputHeight=500,lastMouse={x:0,y:0},lastCode='',ignoreChange=false;
 let retained=null,replacement=null,outputGeneration=0,compiledArtifact=null;
-const storageKey = id => `gllab:draft:v1:${id}`;
+const draftPrefix = 'gllab:draft:v1:';
+const storageKey = id => draftPrefix + id;
 const read = key => {try{return localStorage.getItem(key);}catch{return null;}};
 const write = (key,value) => {try{localStorage.setItem(key,value);return true;}catch{return false;}};
 const sourceSnapshot=()=>snapshot(editor.getValue(),$('language').value);
 const originalSnapshot=lab=>snapshot(lab.code,'cpp');
 function readDraft(lab){try{const draft=JSON.parse(read(storageKey(lab.id)));if(validSnapshot(draft))return {...draft,retained:validSnapshot(draft.retained)?draft.retained:null};}catch{}return null;}
 function updateBackupStatus(){const pending=needsBackup(sourceSnapshot(),originalSnapshot(current),retained);$('backupStatus').textContent=pending?'Download or copy your code before closing or reloading. Browser drafts can be lost.':'Download or copy important code. Browser drafts stay on this device and can be lost.';$('backupStatus').dataset.pending=String(pending);}
-function hasUnbackedWork(){return allLabs.some(lab=>{const value=lab===current?sourceSnapshot():readDraft(lab);return value&&needsBackup(value,originalSnapshot(lab),lab===current?retained:value.retained);});}
+async function loadCatalog() {
+  if (!catalog) {
+    const {labs} = await import('./labs.js?v=4');
+    catalog = [...labs, custom];
+  }
+}
+function hasPrivateDrafts() {
+  try {
+    return Object.keys(localStorage).some(key =>
+      key.startsWith(draftPrefix) && key !== storageKey(custom.id) && key !== storageKey(snake.id));
+  } catch { return false; }
+}
+function loadCatalogForSavedDrafts() {
+  // Older drafts need their original source for the existing beforeunload check.
+  if (!catalog && hasPrivateDrafts()) loadCatalog().catch(() => {});
+}
+function hasUnbackedWork() {
+  if (!catalog && hasPrivateDrafts()) return true;
+  return (catalog ?? [snake, custom]).some(lab => {
+    const draft = lab === current ? {...sourceSnapshot(), retained} : readDraft(lab);
+    return draft && needsBackup(draft, originalSnapshot(lab), draft.retained);
+  });
+}
 const mirror=new OutputMirror({state:()=>({generation:outputGeneration,width:outputWidth,height:outputHeight,title:$('windowTitle').textContent,status:$('statusText').textContent,active,busy,hasFrame:$('canvasPlaceholder').hidden,console:$('consoleOutput').textContent,theme:document.documentElement.dataset.theme==='light'?'light':'dark'}),capture:()=>runner?runner.snapshot():null,input:event=>runner?.handleEvent(event),stop:()=>stop(),blocked:()=>toast('The output tab was blocked. Allow pop-ups for this site and try again.')});
 window.addEventListener('gllab:theme',()=>mirror.update());
 const editor = CodeMirror.fromTextArea($('source'), {
@@ -89,11 +111,31 @@ function reportProgress(message){
   else advanceBuild('load',.3);
 }
 function toast(message){clearTimeout(toastTimer);$('toast').textContent=message;$('toast').hidden=false;toastTimer=setTimeout(()=>$('toast').hidden=true,3000);}
-function filename(){return current.id==='custom'?`my-program.${$('language').value==='c'?'c':'cpp'}`:`lab-${current.id.toLowerCase()}.${$('language').value==='c'?'c':'cpp'}`;}
+function filename(lab = current, language = $('language').value) {
+  let stem = 'my-program';
+  if (lab === snake) stem = 'snake';
+  else if (lab !== custom) stem = $('sidebar').hidden ? 'program' : `lab-${lab.id.toLowerCase()}`;
+  return `${stem}.${language === 'c' ? 'c' : 'cpp'}`;
+}
 function renderLibrary(){
-  if(!libraryVisible){$('labList').replaceChildren();return;}
-  const query=$('labSearch').value.trim().toLowerCase();$('labList').replaceChildren();
-  const visible=allLabs.filter(lab=>(lab.id!=='custom'||current.id==='custom'||read(storageKey('custom')))&&`${lab.id} ${lab.title} ${lab.group}`.toLowerCase().includes(query));
+  const sidebar = $('sidebar');
+  if (sidebar.hidden) {
+    sidebar.replaceChildren();
+    sidebar.removeAttribute('aria-labelledby');
+    return;
+  }
+  if (!sidebar.childElementCount) {
+    sidebar.innerHTML = `<div class="library-heading"><h2 id="sidebarTitle">Lab library</h2><span class="count">17</span></div>
+      <label class="search-box"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 5 5"/></svg><input id="labSearch" type="search" placeholder="Find a lab…" aria-label="Search labs"></label>
+      <nav id="labList" aria-label="Choose a lab"></nav>
+      <div class="sidebar-bottom"><p>Your edits stay in this browser.<br>Download a copy to keep it.</p></div>`;
+    sidebar.setAttribute('aria-labelledby', 'sidebarTitle');
+    $('labSearch').addEventListener('input', renderLibrary);
+  }
+  $('labList').replaceChildren();
+  if (!catalog) return;
+  const query=$('labSearch').value.trim().toLowerCase();
+  const visible=catalog.filter(lab=>(lab.id!=='custom'||current.id==='custom'||read(storageKey('custom')))&&`${lab.id} ${lab.title} ${lab.group}`.toLowerCase().includes(query));
   for(const group of [...new Set(visible.map(l=>l.group))]){
     const section=document.createElement('div');section.className='lab-group';
     const heading=document.createElement('h3');heading.textContent=group;section.append(heading);
@@ -105,17 +147,40 @@ function renderLibrary(){
   }
   if(!visible.length){const p=document.createElement('p');p.className='empty-search';p.textContent='No matching labs.';$('labList').append(p);}
 }
-function toggleLibrary(){
-  const restoreFocus=$('sidebar').contains(document.activeElement);
-  libraryVisible=!libraryVisible;
-  $('sidebar').hidden=!libraryVisible;$('sidebarToggle').hidden=!libraryVisible;
-  $('sidebarToggle').setAttribute('aria-expanded',String(libraryVisible));
-  $('sidebar').classList.toggle('open',libraryVisible);
-  if(!libraryVisible&&current.id!=='custom')selectLab(custom);
-  else renderLibrary();
-  if(!libraryVisible&&restoreFocus)$('newBtn').focus();
+function updateLessonControls() {
+  const privateView = !$('sidebar').hidden;
+  $('breadcrumb').hidden = !privateView && current !== custom;
+  $('lessonToggle').hidden = !privateView || current === custom;
+  $('lessonToggle').setAttribute('aria-expanded', 'false');
+  $('lessonNotes').hidden = true;
+}
+function setLibraryVisible(visible) {
+  const sidebar = $('sidebar');
+  const wasVisible = !sidebar.hidden;
+  if (wasVisible === visible) return;
+  const restoreFocus = sidebar.contains(document.activeElement) || document.activeElement === $('lessonToggle');
+  if (visible) focusBeforeLibrary = document.activeElement;
+  sidebar.hidden = !visible;
+  updateLessonControls();
+  $('fileName').textContent = filename();
+  renderLibrary();
+  if (visible) {
+    $('labSearch').focus();
+    if (!catalog) loadCatalog().then(renderLibrary).catch(() => {
+      if (!sidebar.hidden) $('labList').textContent = 'Could not load the examples. Reload the page to try again.';
+    });
+  } else {
+    if (restoreFocus) {
+      if (focusBeforeLibrary?.isConnected && focusBeforeLibrary !== document.body) focusBeforeLibrary.focus();
+      else editor.focus();
+    }
+    focusBeforeLibrary = null;
+  }
   editor.refresh();
-  toast(libraryVisible?'Library shown.':'Library hidden.');
+}
+function setProgramUrl(lab) {
+  const hash = lab === snake ? '#snake' : '';
+  if (location.hash !== hash) history.replaceState(null, '', location.pathname + location.search + hash);
 }
 function selectLab(lab,{initial=false,source=null,language=null}={}){
   if(!initial)saveDraft();
@@ -124,20 +189,22 @@ function selectLab(lab,{initial=false,source=null,language=null}={}){
   ignoreChange=true;editor.setValue(source??draft?.code??lab.code);ignoreChange=false;
   $('language').value=language??draft?.language??'cpp';updateLanguage();
   $('lessonTitle').textContent=lab.title;$('lessonDescription').textContent=lab.description;
-  $('lessonToggle').hidden=lab.id==='custom';$('lessonNotes').hidden=true;$('lessonToggle').setAttribute('aria-expanded','false');
+  updateLessonControls();
   const personal=lab.id==='custom';
   $('resetDialog').querySelector('h2').textContent=personal?'Reset your program?':'Restore this example?';
-  $('resetDialog').querySelector('p').textContent=(personal?'Your saved source will be replaced by the starter program.':'Your saved edits for this lab will be replaced by the original example.')+' Download or copy important code before replacing it.';
+  $('resetDialog').querySelector('p').textContent=(personal?'Your saved source will be replaced by the starter program.':'Your saved edits will be replaced by the original example.')+' Download or copy important code before replacing it.';
   $('confirmReset').textContent=personal?'Reset program':'Restore example';
   $('resetBtn').title=personal?'Restore the starter program':'Restore the original example';
   $('breadcrumb').replaceChildren(document.createTextNode(lab.group),Object.assign(document.createElement('span'),{textContent:'/'}),document.createTextNode(lab.id==='custom'?'New program':`Lab ${lab.id.padStart(2,'0')}`));
   $('exercise').textContent=lab.exercise;$('notes').replaceChildren(...lab.notes.map(note=>Object.assign(document.createElement('li'),{textContent:note})));
   $('pageReference').textContent=lab.page?`Adapted from the COMP 461 lab manual · page ${lab.page}`:'Your own C/C++ source';
-  $('dirtyDot').hidden=editor.getValue()===lab.code;renderLibrary();$('sidebar').classList.remove('open');
+  $('dirtyDot').hidden=editor.getValue()===lab.code;
+  if (!$('sidebar').hidden && matchMedia('(max-width: 760px)').matches) setLibraryVisible(false);
+  else renderLibrary();
   $('canvasPlaceholder').hidden=false;$('statusText').textContent='Ready to compile';$('statusLed').className='status-led';
   $('consoleOutput').classList.remove('error');$('consoleOutput').textContent=`${lab.title}\n${lab.description}\n\n${compiler.ready?'Compiler ready. Press Run or Ctrl+Enter.':'Press Run to load the C/C++ compiler (about 25 MB plus libraries on first use).'}\n`;
   $('canvasSize').textContent='500 × 500';outputWidth=500;outputHeight=500;resetCanvas();
-  write('gllab:selected',lab.id);if(!initial){history.replaceState(null,'',`#lab=${encodeURIComponent(lab.id)}`);saveDraft();}updateBackupStatus();mirror.update();editor.scrollTo(0,0);
+  if(!initial){setProgramUrl(lab);saveDraft();}updateBackupStatus();mirror.update();editor.scrollTo(0,0);
 }
 function updateLanguage(){editor.setOption('mode',$('language').value==='c'?'text/x-csrc':'text/x-c++src');$('fileName').textContent=filename();}
 function appendLog(message){const output=$('consoleOutput');output.textContent+=String(message).replace(/\x1b\[[0-9;]*m/g,'');if(output.textContent.length>50000)output.textContent=output.textContent.slice(-50000);output.scrollTop=output.scrollHeight;}
@@ -194,15 +261,16 @@ function showMenu(menu){const popup=$('canvasMenu');popup.replaceChildren();for(
 function downloadBlob(blob,name){const url=URL.createObjectURL(blob);const link=document.createElement('a');link.href=url;link.download=name;link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
 function markRetained(target){const kept=snapshot(target.value.code,target.value.language);if(target.lab===current){retained=kept;saveDraft();}else{const draft=readDraft(target.lab);if(draft&&sameSnapshot(draft,target.value))write(storageKey(target.lab.id),JSON.stringify({...draft,retained:kept}));}}
 function backupTarget(){return {lab:current,value:sourceSnapshot()};}
-function downloadTarget(target){const ext=target.value.language==='c'?'c':'cpp',name=target.lab.id==='custom'?`my-program.${ext}`:`lab-${target.lab.id.toLowerCase()}.${ext}`;try{downloadBlob(new Blob([target.value.code],{type:'text/plain;charset=utf-8'}),name);markRetained(target);toast('Source download requested. Keep the downloaded file.');return true;}catch{toast('Download failed. Copy your code to keep it.');return false;}}
+function downloadTarget(target){const name=filename(target.lab,target.value.language);try{downloadBlob(new Blob([target.value.code],{type:'text/plain;charset=utf-8'}),name);markRetained(target);toast('Source download requested. Keep the downloaded file.');return true;}catch{toast('Download failed. Copy your code to keep it.');return false;}}
 function downloadSource(){saveDraft();downloadTarget(backupTarget());}
 async function copyTarget(target){const copied=await copySource(target.value.code);if(copied){markRetained(target);toast('Code copied. Paste it into a file to keep it.');}else toast('Copy was blocked. Select your code and copy it manually, or download it.');return copied;}
 function copyCode(){return copyTarget(backupTarget());}
 function guardReplacement(target,message){if(!needsBackup(target.value,originalSnapshot(target.lab),target.lab===current?retained:readDraft(target.lab)?.retained))return Promise.resolve(true);$('replaceTitle').textContent='Keep a copy before replacing your code';$('replaceMessage').textContent=message;replacement=target;$('replaceDialog').showModal();return new Promise(resolve=>{replacement.resolve=resolve;});}
 function finishReplacement(confirmed){const pending=replacement;replacement=null;$('replaceDialog').close();pending?.resolve?.(confirmed);}
-$('runBtn').addEventListener('click',run);$('stopBtn').addEventListener('click',()=>stop());$('labSearch').addEventListener('input',renderLibrary);
+$('runBtn').addEventListener('click',run);$('stopBtn').addEventListener('click',()=>stop());
 $('language').addEventListener('change',()=>{updateLanguage();saveDraft();});$('downloadBtn').addEventListener('click',downloadSource);$('copyBtn').addEventListener('click',copyCode);$('popoutBtn').addEventListener('click',()=>mirror.open());
-$('newBtn').addEventListener('click',()=>selectLab(custom));$('sidebarToggle').addEventListener('click',()=>{if(libraryVisible){const open=$('sidebar').classList.toggle('open');$('sidebarToggle').setAttribute('aria-expanded',String(open));}});
+$('newBtn').addEventListener('click',()=>selectLab(custom));
+document.querySelector('.skip-link').addEventListener('click',event=>{event.preventDefault();$('main').focus();});
 $('lessonToggle').addEventListener('click',()=>{const open=$('lessonNotes').hidden;$('lessonNotes').hidden=!open;$('lessonToggle').setAttribute('aria-expanded',String(open));editor.refresh();});
 $('clearConsole').addEventListener('click',()=>{$('consoleOutput').textContent='';$('consoleOutput').classList.remove('error');});
 $('importBtn').addEventListener('click',()=>$('fileInput').click());$('fileInput').addEventListener('change',async e=>{const file=e.target.files[0];if(!file)return;try{if(file.size>1024*1024){toast('Please open a source file smaller than 1 MB.');return;}const source=await file.text(),language=/\.c$/i.test(file.name)?'c':'cpp';const draft=current===custom?sourceSnapshot():readDraft(custom);if(draft&&!sameSnapshot(draft,snapshot(source,language))&&!await guardReplacement({lab:custom,value:draft},'Opening this file will replace your personal program. Download or copy that program first, or keep it.'))return;selectLab(custom,{source,language});toast(`Opened ${file.name}`);}catch{toast('This file could not be opened. Your current code is still here.');}finally{e.target.value='';}});
@@ -215,40 +283,31 @@ $('fontDown').addEventListener('click',()=>changeFont(-1));$('fontUp').addEventL
 $('wrapBtn').addEventListener('click',()=>{const on=!preferredWrap;setWrap(on);write('gllab:wrap',String(on));editor.refresh();toast(on?($('editorHost').clientWidth<360?'Wrap enabled for wider panes. Narrow panes scroll sideways.':'Long lines wrap.'):'Long lines scroll sideways.');});
 $('fullscreenBtn').addEventListener('click',async()=>{try{if(document.fullscreenElement)await document.exitFullscreen();else await $('canvasSurround').requestFullscreen();}catch{toast('Fullscreen is unavailable in this browser.');}});
 $('snapshotBtn').addEventListener('click',async()=>{if(!runner){toast('Run a graphics program before saving an image.');return;}try{const blob=await runner.snapshot();downloadBlob(blob,filename().replace(/\.(cpp|c)$/,'.png'));toast('Graphics image downloaded.');}catch(error){toast(error.message);}});
-document.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Enter'){e.preventDefault();if(!busy)run();}if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='s'){e.preventDefault();downloadSource();}if(e.key==='Escape'){$('canvasMenu').hidden=true;$('sidebar').classList.remove('open');}});
+document.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Enter'){e.preventDefault();if(!busy)run();}if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='s'){e.preventDefault();downloadSource();}if(e.key==='Escape'){$('canvasMenu').hidden=true;if($('sidebar').contains(e.target))setLibraryVisible(false);}});
 document.addEventListener('pointerdown',e=>{if(!$('canvasMenu').contains(e.target)&&e.target!==$('canvas'))$('canvasMenu').hidden=true;});
 window.addEventListener('beforeunload',e=>{saveDraft();if(hasUnbackedWork()){e.preventDefault();e.returnValue='';}});
-window.addEventListener('pagehide',saveDraft);
+window.addEventListener('pagehide',()=>{saveDraft();setLibraryVisible(false);});
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='hidden')saveDraft();});
-// Every visit starts in the personal workspace. Drafts remain saved per program.
-selectLab(custom,{initial:true});
-if(new URLSearchParams(location.hash.slice(1)).has('lab'))history.replaceState(null,'',location.pathname+location.search);
+function followProgramLink(initial = false) {
+  const hash = location.hash;
+  const legacy = hash.startsWith('#lab=');
+  if (!initial && hash && hash !== '#snake' && !legacy) return;
+  const lab = hash === '#snake' || hash === '#lab=17' ? snake : custom;
+  setLibraryVisible(false);
+  if (initial || current !== lab) selectLab(lab, {initial});
+  if (legacy) setProgramUrl(lab);
+}
+followProgramLink(true);
+window.addEventListener('hashchange', () => followProgramLink());
+loadCatalogForSavedDrafts();
+window.addEventListener('storage', loadCatalogForSavedDrafts);
 
-document.addEventListener('keydown',e=>{
-  if(e.ctrlKey&&e.altKey&&!e.metaKey&&!e.shiftKey&&(e.code==='KeyB'||e.key.toLowerCase()==='b')){
-    e.preventDefault();e.stopPropagation();if(!e.repeat)toggleLibrary();
-  }
-},true);
-
-// Observe three-finger horizontal swipes without cancelling normal scrolling.
-let librarySwipe=null;
-document.addEventListener('touchstart',e=>{
-  if(e.touches.length!==3){librarySwipe=null;return;}
-  librarySwipe={started:performance.now(),points:Array.from(e.touches,t=>({id:t.identifier,x:t.clientX,y:t.clientY})),matched:false};
-},{passive:true});
-document.addEventListener('touchmove',e=>{
-  if(!librarySwipe)return;
-  if(e.touches.length!==3||performance.now()-librarySwipe.started>1200){librarySwipe=null;return;}
-  const moves=librarySwipe.points.map(start=>{const touch=Array.from(e.touches).find(t=>t.identifier===start.id);return touch?{x:touch.clientX-start.x,y:touch.clientY-start.y}:null;});
-  if(moves.some(move=>!move)){librarySwipe=null;return;}
-  const direction=Math.sign(moves[0].x);
-  librarySwipe.matched=moves.every(move=>Math.abs(move.x)>=70&&Math.sign(move.x)===direction&&Math.abs(move.y)<=60&&Math.abs(move.x)>=Math.abs(move.y)*1.5);
-},{passive:true});
-document.addEventListener('touchend',()=>{
-  if(librarySwipe?.matched&&performance.now()-librarySwipe.started<=1200)toggleLibrary();
-  librarySwipe=null;
-},{passive:true});
-document.addEventListener('touchcancel',()=>{librarySwipe=null;},{passive:true});
+document.addEventListener('keydown', event => {
+  if (event.code !== 'Digit7' || !event.ctrlKey || !event.shiftKey || event.altKey || event.metaKey) return;
+  event.preventDefault();
+  event.stopPropagation();
+  if (!event.repeat) setLibraryVisible($('sidebar').hidden);
+}, true);
 
 $('stdin').addEventListener('input',()=>{$('inputState').hidden=!$('stdin').value.trim();});
 $('inputToggle').addEventListener('click',()=>{const open=$('inputPanel').hidden;$('inputPanel').hidden=!open;$('consoleOutput').hidden=open;$('inputToggle').setAttribute('aria-expanded',String(open));if(open)$('stdin').focus();});

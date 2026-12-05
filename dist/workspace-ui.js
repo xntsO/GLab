@@ -67,7 +67,7 @@ window.addEventListener('pageshow', refreshEditor);
 for (const id of ['newBtn', 'confirmReplace', 'confirmReset']) {
   document.getElementById(id).addEventListener('click', () => selectView('editor'));
 }
-document.getElementById('labList').addEventListener('click', event => {
+document.getElementById('sidebar').addEventListener('click', event => {
   if (event.target.closest('.lab-button')) selectView('editor');
 });
 

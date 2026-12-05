@@ -12,7 +12,7 @@ GLab uses Emscripten through Emception to compile C11 and C++17 to WebAssembly. 
 - Desktop and mobile layouts, resizable and collapsible panels, and dark/light themes.
 - GLUT/GLFW graphics, supported GLU helpers, keyboard and mouse input, PNG capture, and a separate output window.
 - Standard input supplied before each run, console output, build arguments, and JS/Wasm export.
-- English and Arabic guides and a hidden teaching library.
+- English and Arabic getting-started guides.
 
 ## C++ and game classes
 
@@ -22,7 +22,7 @@ GLUT takes plain function pointers. Use a static member callback or a captureles
 
 ## Drag to rotate: `<GL/orbit.h>`
 
-The compiler supplies a header-only helper, `dist/emscripten/toolchain/compat/GL/orbit.h`, that works in C and C++. Add `#include <GL/orbit.h>`, call `orbitApply()` in `display()` after the camera transform and before drawing (between `glPushMatrix()`/`glPopMatrix()`), and call `orbitInstall(NULL)` in `main()`. To keep your own click handling, pass your mouse function instead: `orbitInstall(mouse)`. Left drag rotates. Right drag, or Shift + left drag, moves the scene under the pointer, including in perspective. The wheel zooms. A click without a drag still reaches your function as `GLUT_DOWN` then `GLUT_UP`. The helper takes over `glutMouseFunc` and `glutMotionFunc`; a program with its own motion callback can call `orbitMotion(x, y)` from it. Labs 10–13, 15 and 16 use it. Lab 14 writes the same controls out by hand. Copy the header next to your program to build it outside the browser.
+The compiler supplies a header-only helper, `dist/emscripten/toolchain/compat/GL/orbit.h`, that works in C and C++. Add `#include <GL/orbit.h>`, call `orbitApply()` in `display()` after the camera transform and before drawing (between `glPushMatrix()`/`glPopMatrix()`), and call `orbitInstall(NULL)` in `main()`. To keep your own click handling, pass your mouse function instead: `orbitInstall(mouse)`. Left drag rotates. Right drag, or Shift + left drag, moves the scene under the pointer, including in perspective. The wheel zooms. A click without a drag still reaches your function as `GLUT_DOWN` then `GLUT_UP`. The helper takes over `glutMouseFunc` and `glutMotionFunc`; a program with its own motion callback can call `orbitMotion(x, y)` from it. Copy the header next to your program to build it outside the browser.
 
 ## Run locally
 

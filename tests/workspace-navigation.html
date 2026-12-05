@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Workspace navigation regression test</title>
+<pre id="result">Running…</pre>
+<script type="module">
+// Serve the repository root on a fresh localhost port and open this file.
+const result = document.querySelector('#result');
+let frame;
+async function visit(hash = '') {
+  frame?.remove();
+  frame = document.createElement('iframe');
+  frame.title = 'Workspace under test';
+  frame.src = '../dist/' + hash;
+  const loaded = new Promise(resolve => frame.addEventListener('load', resolve, {once: true}));
+  document.body.append(frame);
+  await loaded;
+  return frame.contentDocument;
+}
+function check(condition, message) {
+  if (!condition) throw new Error(message);
+}
+function toggle(doc, key = '&', repeat = false) {
+  doc.activeElement.dispatchEvent(new KeyboardEvent('keydown', {
+    key, code: 'Digit7', ctrlKey: true, shiftKey: true, repeat, bubbles: true, cancelable: true
+  }));
+}
+function checkPublic(doc) {
+  const sidebar = doc.querySelector('#sidebar');
+  check(!sidebar.getClientRects().length && !sidebar.childElementCount, 'The hidden sidebar exposes its contents');
+  check(!doc.querySelector('#sidebarToggle'), 'A button exposes the sidebar');
+  check(doc.querySelector('#lessonToggle').hidden && doc.querySelector('#lessonNotes').hidden, 'Notes are visible');
+  const hint = /lab library|lab[ -]17|choose a lab|find a lab|ctrl\s*\+\s*(alt|shift)\s*\+\s*[b7]/i;
+  check(!hint.test(doc.body.innerText), 'The workspace reveals the catalog');
+  for (const el of doc.querySelectorAll('[title], [aria-label]')) {
+    if (el.getClientRects().length) check(!hint.test(el.title + ' ' + el.getAttribute('aria-label')), 'A tooltip or label reveals the catalog');
+  }
+  for (const id of ['helpBtn', 'shortcutsBtn']) {
+    doc.getElementById(id).click();
+    const guide = doc.querySelector('#guideDialog');
+    check(guide.open && !hint.test(guide.innerText), id + ' reveals the catalog');
+    doc.querySelector('#closeGuide').click();
+  }
+}
+try {
+  let doc = await visit();
+  checkPublic(doc);
+  check(doc.querySelector('#lessonTitle').textContent === 'My program', 'Wrong default program');
+  for (const hash of ['#snake', '#lab=17']) {
+    doc = await visit(hash);
+    check(/Snake/.test(doc.querySelector('#lessonTitle').textContent), hash + ' did not load Snake');
+    check(doc.querySelector('#fileName').textContent === 'snake.cpp', 'Wrong source file');
+    checkPublic(doc);
+    check(!frame.contentWindow.performance.getEntriesByType('resource').some(r => /\/labs\.js\b/.test(r.name)), 'Downloaded the private catalog');
+  }
+  const editor = doc.querySelector('.CodeMirror').CodeMirror;
+  editor.focus();
+  toggle(doc, '٧');
+  const deadline = performance.now() + 5000;
+  while (!doc.querySelector('[data-lab="17"]') && performance.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  check(doc.querySelector('[data-lab="17"]') && !doc.querySelector('#sidebar').hidden, 'Shortcut did not open the catalog');
+  toggle(doc, '٧', true);
+  check(!doc.querySelector('#sidebar').hidden, 'Key repeat closed the catalog');
+  toggle(doc);
+  checkPublic(doc);
+  check(doc.querySelector('#fileName').textContent === 'snake.cpp', 'Closing the sidebar unloaded Snake');
+  doc = await visit('#lab=2');
+  checkPublic(doc);
+  check(doc.querySelector('#lessonTitle').textContent === 'My program', 'Guessed link opened a private lab');
+  const win = frame.contentWindow;
+  const changed = new Promise(resolve => win.addEventListener('hashchange', resolve, {once: true}));
+  win.location.hash = 'snake';
+  await changed;
+  doc.querySelector('.skip-link').click();
+  check(win.location.hash === '#snake' && doc.activeElement.id === 'main', 'Skip link lost the program URL');
+  check(doc.querySelector('#fileName').textContent === 'snake.cpp', 'Same-tab navigation lost Snake');
+  checkPublic(doc);
+  result.textContent = 'PASS';
+} catch (error) {
+  result.textContent = 'FAIL: ' + error.message;
+  throw error;
+}
+</script>
+</html>

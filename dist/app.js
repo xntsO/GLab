@@ -1,13 +1,13 @@
-import {snake, starter} from './programs.js?v=1';
-import {Compiler, Runner, bindCanvasInput} from './emscripten-adapter.js?v=8';
+import {snake, starter} from './programs.js?v=2';
+import {Compiler, Runner, bindCanvasInput} from './emscripten-adapter.js?v=9';
 import {snapshot, sameSnapshot, validSnapshot, needsBackup, copySource} from './backup.js?v=5';
-import {OutputMirror} from './output-mirror.js?v=9';
+import {OutputMirror} from './output-mirror.js?v=10';
 
 const $ = id => document.getElementById(id);
 const compiler = new Compiler();
 const custom = {id:'custom',title:'My program',group:'Your workspace',description:'A blank canvas for your own C or C++ ideas.',page:null,code:starter,exercise:'Write your own C or C++ program, or open an existing source file.',notes:['A single source file is compiled with the included C/C++ standard library and graphics headers.']};
 let current = custom, catalog, focusBeforeLibrary;
-let runner, runToken=0, busy=false, active=false, saveTimer, toastTimer, errorLines=[];
+let runner, runToken=0, busy=false, active=false, saveTimer, toastTimer, errorLines=[], lastDiagnostic='';
 let outputWidth=500,outputHeight=500,lastMouse={x:0,y:0},lastCode='',ignoreChange=false;
 let retained=null,replacement=null,outputGeneration=0,compiledArtifact=null;
 const draftPrefix = 'gllab:draft:v1:';
@@ -20,7 +20,7 @@ function readDraft(lab){try{const draft=JSON.parse(read(storageKey(lab.id)));if(
 function updateBackupStatus(){const pending=needsBackup(sourceSnapshot(),originalSnapshot(current),retained);$('backupStatus').textContent=pending?'Download or copy your code before closing or reloading. Browser drafts can be lost.':'Download or copy important code. Browser drafts stay on this device and can be lost.';$('backupStatus').dataset.pending=String(pending);}
 async function loadCatalog() {
   if (!catalog) {
-    const {labs} = await import('./labs.js?v=4');
+    const {labs} = await import('./labs.js?v=5');
     catalog = [...labs, custom];
   }
 }
@@ -41,7 +41,7 @@ function hasUnbackedWork() {
     return draft && needsBackup(draft, originalSnapshot(lab), draft.retained);
   });
 }
-const mirror=new OutputMirror({state:()=>({generation:outputGeneration,width:outputWidth,height:outputHeight,title:$('windowTitle').textContent,status:$('statusText').textContent,active,busy,hasFrame:$('canvasPlaceholder').hidden,console:$('consoleOutput').textContent,theme:document.documentElement.dataset.theme==='light'?'light':'dark'}),capture:()=>runner?runner.snapshot():null,input:event=>runner?.handleEvent(event),stop:()=>stop(),blocked:()=>toast('The output tab was blocked. Allow pop-ups for this site and try again.')});
+const mirror=new OutputMirror({state:()=>({generation:outputGeneration,width:outputWidth,height:outputHeight,title:$('windowTitle').textContent,status:$('statusText').textContent,active,busy,hasFrame:$('canvasPlaceholder').hidden,console:(flushLog(),$('consoleOutput').textContent),theme:document.documentElement.dataset.theme==='light'?'light':'dark'}),capture:()=>runner?runner.snapshot():null,input:event=>runner?.handleEvent(event),stop:()=>stop(),blocked:()=>toast('The output tab was blocked. Allow pop-ups for this site and try again.')});
 window.addEventListener('gllab:theme',()=>mirror.update());
 const editor = CodeMirror.fromTextArea($('source'), {
   mode:'text/x-c++src',lineNumbers:true,indentUnit:4,tabSize:4,indentWithTabs:false,
@@ -125,7 +125,7 @@ function renderLibrary(){
     return;
   }
   if (!sidebar.childElementCount) {
-    sidebar.innerHTML = `<div class="library-heading"><h2 id="sidebarTitle">Lab library</h2><span class="count">17</span></div>
+    sidebar.innerHTML = `<div class="library-heading"><h2 id="sidebarTitle">Lab library</h2><span class="count"></span></div>
       <label class="search-box"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 5 5"/></svg><input id="labSearch" type="search" placeholder="Find a lab…" aria-label="Search labs"></label>
       <nav id="labList" aria-label="Choose a lab"></nav>
       <div class="sidebar-bottom"><p>Your edits stay in this browser.<br>Download a copy to keep it.</p></div>`;
@@ -134,6 +134,7 @@ function renderLibrary(){
   }
   $('labList').replaceChildren();
   if (!catalog) return;
+  sidebar.querySelector('.count').textContent = String(catalog.filter(lab => lab.id !== 'custom').length);
   const query=$('labSearch').value.trim().toLowerCase();
   const visible=catalog.filter(lab=>(lab.id!=='custom'||current.id==='custom'||read(storageKey('custom')))&&`${lab.id} ${lab.title} ${lab.group}`.toLowerCase().includes(query));
   for(const group of [...new Set(visible.map(l=>l.group))]){
@@ -184,7 +185,7 @@ function setProgramUrl(lab) {
 }
 function selectLab(lab,{initial=false,source=null,language=null}={}){
   if(!initial)saveDraft();
-  stop(false);current=lab;lastCode='';clearErrors();
+  stop(false);current=lab;lastCode='';clearErrors();compiledArtifact=null;$('exportBuildBtn').disabled=true;
   const draft=readDraft(lab);retained=source!==null?snapshot(source,language??'cpp'):draft?.retained??null;
   ignoreChange=true;editor.setValue(source??draft?.code??lab.code);ignoreChange=false;
   $('language').value=language??draft?.language??'cpp';updateLanguage();
@@ -202,16 +203,87 @@ function selectLab(lab,{initial=false,source=null,language=null}={}){
   if (!$('sidebar').hidden && matchMedia('(max-width: 760px)').matches) setLibraryVisible(false);
   else renderLibrary();
   $('canvasPlaceholder').hidden=false;$('statusText').textContent='Ready to compile';$('statusLed').className='status-led';
-  $('consoleOutput').classList.remove('error');$('consoleOutput').textContent=`${lab.title}\n${lab.description}\n\n${compiler.ready?'Compiler ready. Press Run or Ctrl+Enter.':'Press Run to load the C/C++ compiler (about 25 MB plus libraries on first use).'}\n`;
+  $('consoleOutput').classList.remove('error');resetLog(`${lab.title}\n${lab.description}\n\n${compiler.ready?readyHint:loadHint}\n`);
   $('canvasSize').textContent='500 × 500';outputWidth=500;outputHeight=500;resetCanvas();
   if(!initial){setProgramUrl(lab);saveDraft();}updateBackupStatus();mirror.update();editor.scrollTo(0,0);
 }
 function updateLanguage(){editor.setOption('mode',$('language').value==='c'?'text/x-csrc':'text/x-c++src');$('fileName').textContent=filename();}
-function appendLog(message){const output=$('consoleOutput');output.textContent+=String(message).replace(/\x1b\[[0-9;]*m/g,'');if(output.textContent.length>50000)output.textContent=output.textContent.slice(-50000);output.scrollTop=output.scrollHeight;}
-function clearErrors(){for(const line of errorLines)editor.removeLineClass(line,'background','compile-error-line');errorLines=[];}
-function markErrors(message){for(const match of message.matchAll(/(?:playground|main|input)\.(?:cpp|c):(\d+):\d+: (?:fatal )?error:/g)){const line=Number(match[1])-1;if(line<editor.lineCount()){editor.addLineClass(line,'background','compile-error-line');errorLines.push(line);}}if(errorLines.length)editor.scrollIntoView({line:errorLines[0],ch:0},60);}
+// Console output is queued and written once per animation frame, so programs that print
+// thousands of lines never force a full-text DOM rewrite per chunk.
+const logLimit=50000,logQueue=[];let logFrame=0;
+const readyHint='Compiler ready. Press Run or Ctrl+Enter.',loadHint='Press Run to load the C/C++ compiler (about 25 MB plus libraries on first use).';
+const stripAnsi=text=>String(text).replace(/\x1b\[[0-9;]*[A-Za-z]/g,'');
+function trimLog(output){let excess=output.textContent.length-logLimit;while(excess>0&&output.firstChild){const node=output.firstChild,length=node.textContent.length;if(node.nodeType===Node.TEXT_NODE&&length>excess){node.deleteData(0,excess);break;}excess-=length;node.remove();}}
+function flushLog(){
+  if(logFrame){cancelAnimationFrame(logFrame);logFrame=0;}
+  if(!logQueue.length)return;
+  const output=$('consoleOutput'),stick=output.scrollHeight-output.scrollTop-output.clientHeight<48;
+  for(const part of logQueue.splice(0)){if(typeof part==='string'&&output.lastChild?.nodeType===Node.TEXT_NODE)output.lastChild.appendData(part);else output.append(part);}
+  trimLog(output);
+  if(stick)output.scrollTop=output.scrollHeight;
+}
+function queueLog(part){logQueue.push(part);if(!logFrame)logFrame=requestAnimationFrame(()=>{logFrame=0;flushLog();});}
+function appendLog(message){let text=stripAnsi(message);if(!text)return;if(typeof logQueue.at(-1)==='string')text=logQueue.pop()+text;queueLog(text.length>logLimit?text.slice(-logLimit):text);}
+function resetLog(text=''){logQueue.length=0;if(logFrame){cancelAnimationFrame(logFrame);logFrame=0;}$('consoleOutput').textContent=text;lastDiagnostic='';}
+// Compiler output: readable file names, no ANSI colour, no toolchain sanity checks or command dumps.
+function cleanDiagnostics(message){
+  const kept=[];
+  for(let line of stripAnsi(message).replace(/\/working\/job-[^/\s:]+\/input\.(cpp|c)\b/g,'main.$1').replace(/([^\s/\\])((?:em\+\+|emcc|wasm-ld):)/g,'$1\n$2').split('\n')){
+    if(/^\s*shared:INFO:/.test(line))continue;
+    const dump=/^(em\+\+|emcc): error: '[^']*' failed(?: \(([^)]*)\))?/.exec(line);
+    if(dump)line=`${dump[1]}: error: compilation failed${dump[2]?` (${dump[2]})`:''}`;
+    else if(/^(?:em\+\+|emcc): error: '\//.test(line)&&line.length>160)continue;
+    if(line.trim()&&line===kept.at(-1))continue;
+    kept.push(line);
+  }
+  return kept.join('\n').replace(/\n{3,}/g,'\n\n').trim();
+}
+// main.cpp:L:C locations become buttons; the console's text content is unchanged.
+function diagnosticNodes(text){
+  const fragment=document.createDocumentFragment();let index=0;
+  for(const match of text.matchAll(/\bmain\.(?:cpp|c):(\d+)(?::(\d+))?/g)){
+    if(match.index>index)fragment.append(text.slice(index,match.index));
+    const link=document.createElement('button');link.type='button';link.className='console-link';link.textContent=match[0];
+    link.dataset.line=match[1];link.dataset.col=match[2]||'1';link.title=`Go to line ${match[1]}${match[2]?`, column ${match[2]}`:''}`;
+    fragment.append(link);index=match.index+match[0].length;
+  }
+  if(index<text.length)fragment.append(text.slice(index));
+  return fragment;
+}
+function appendDiagnostic(text){if(text)queueLog(diagnosticNodes(text));}
+function jumpToSource(line,column){
+  const target=Math.max(0,Math.min(editor.lineCount()-1,line-1)),ch=Math.max(0,Math.min(editor.getLine(target).length,column-1));
+  window.dispatchEvent(new CustomEvent('gllab:view',{detail:{view:'editor'}}));
+  editor.setCursor({line:target,ch});editor.focus();
+  requestAnimationFrame(()=>{editor.refresh();editor.scrollIntoView({line:target,ch},80);});
+}
+const blockingLoop=/while\s*\(\s*!\s*glfwWindowShouldClose|for\s*\(\s*;\s*;\s*\)/;
+function failureHints(message,source,language,compileError){
+  const hints=[];
+  if(compileError&&(/'main' must return 'int'/.test(message)||language==='cpp'&&/\bvoid\s+main\s*\(/.test(source)))hints.push('Hint: C++ requires main to return int. Write int main() or int main(int argc, char** argv) instead of void main().');
+  if(!compileError&&blockingLoop.test(source)&&/did not start|timed out|not respond/i.test(message))hints.push('Hint: main() may be stuck in a loop such as while (!glfwWindowShouldClose(window)) or for (;;). In the browser, each frame must return control: draw from glutDisplayFunc or glutIdleFunc, or keep the loop body short.');
+  return hints;
+}
+function programHints(source){
+  const mode=/glutInitDisplayMode\s*\(([^;]*)\)\s*;/.exec(source);
+  return /glEnable\s*\(\s*GL_DEPTH_TEST\s*\)/.test(source)&&mode&&!/GLUT_DEPTH/.test(mode[1])?['Hint: glEnable(GL_DEPTH_TEST) needs a depth buffer. Add GLUT_DEPTH to glutInitDisplayMode(...); without it, depth testing may have no effect with desktop GLUT.']:[];
+}
+function clearErrors(){for(const line of errorLines){editor.removeLineClass(line,'background','compile-error-line');editor.removeLineClass(line,'gutter','compile-error-gutter');}errorLines=[];}
+function markErrors(message){
+  const marked=new Set();let count=0,first=-1;
+  for(const match of stripAnsi(message).matchAll(/(?:playground|main|input|visitor)\.(?:cpp|c):(\d+)(?::(\d+))?: (?:fatal )?error:/g)){
+    count++;const line=Number(match[1])-1;
+    if(!(line>=0&&line<editor.lineCount()))continue;
+    if(first<0)first=line;
+    if(marked.has(line))continue;marked.add(line);
+    const handle=editor.addLineClass(line,'background','compile-error-line');editor.addLineClass(handle,'gutter','compile-error-gutter');errorLines.push(handle);
+  }
+  if(first>=0)editor.scrollIntoView({line:first,ch:0},60);
+  return {count,first};
+}
+function errorSummary({count,first}){if(!count)return 'Compile failed. Check the console';return `${count} error${count===1?'':'s'}${first<0?'':count===1?` · line ${first+1}`:` · first on line ${first+1}`}`;}
 function setBusy(value){busy=value;$('editorPane').setAttribute('aria-busy',String(value));$('runBtn').disabled=value;$('runBtn').querySelector('span').textContent=value?'Compiling…':'Run program';$('stopBtn').disabled=!value&&!active;$('progressTrack').hidden=!value;}
-function handleFailure(error,token){if(token!==runToken)return;const message=error.diagnostics||error.message||String(error);$('consoleOutput').classList.add('error');appendLog(`\n${message}\n`);markErrors(message);$('statusText').textContent=error.diagnostics?'Compile failed. Check the console':'Check the console';$('statusLed').className='status-led error';if(stepReached<0)advanceBuild('start');finishBuild('error');active=false;setBusy(false);mirror.update();window.dispatchEvent(new CustomEvent('gllab:view',{detail:{view:'console'}}));}
+function handleFailure(error,token){if(token!==runToken)return;const compileError=Boolean(error.diagnostics),raw=error.diagnostics||error.message||String(error),message=compileError?cleanDiagnostics(raw):stripAnsi(raw).trim();$('consoleOutput').classList.add('error');if(message&&message!==lastDiagnostic){lastDiagnostic=message;appendDiagnostic(`\n${message}\n`);}for(const hint of failureHints(message,lastCode,$('language').value,compileError))appendLog(`${hint}\n`);const errors=markErrors(message);$('statusText').textContent=compileError?errorSummary(errors):'Check the console';$('statusLed').className='status-led error';if(stepReached<0)advanceBuild('start');finishBuild('error');active=false;setBusy(false);mirror.update();window.dispatchEvent(new CustomEvent('gllab:view',{detail:{view:'console'}}));}
 async function run(){
   if(busy)return;
   saveDraft();$('inputPanel').hidden=true;$('consoleOutput').hidden=false;$('inputToggle').setAttribute('aria-expanded','false');const source=editor.getValue();if(!source.trim()){toast('Write some code before running.');return;}
@@ -223,41 +295,47 @@ async function run(){
     const message='Build options must be a JSON array of strings, for example ["-O2"].';
     $('compilerFlags').setCustomValidity(message);
     $('compilerFlags').setAttribute('aria-invalid','true');
-    $('compilerOptionsDialog').showModal();
+    if(!$('compilerOptionsDialog').open)$('compilerOptionsDialog').showModal();
     $('compilerFlags').focus();$('compilerFlags').reportValidity();toast(message);
     return;
   }
   window.dispatchEvent(new CustomEvent('gllab:view',{detail:{view:'output'}}));
-  stop(false);const token=++runToken;clearErrors();lastCode=source;compiledArtifact=null;$('exportBuildBtn').disabled=true;$('consoleOutput').textContent='';$('consoleOutput').classList.remove('error');setBusy(true);$('statusText').textContent='Preparing compiler';resetBuild('busy');advanceBuild('load');
+  stop(false);const token=++runToken,language=$('language').value;let hadFrame=false,exitCode=null;clearErrors();lastCode=source;compiledArtifact=null;$('exportBuildBtn').disabled=true;resetLog();$('consoleOutput').classList.remove('error');setBusy(true);$('statusText').textContent='Preparing compiler';resetBuild('busy');advanceBuild('load');
   try{
     await compiler.init(message=>{if(token!==runToken)return;$('statusText').textContent=message;appendLog(message+'\n');reportProgress(message);});
     if(token!==runToken)return;
-    const result=await compiler.compile(source,{language:$('language').value,args});if(token!==runToken)return;
+    const result=await compiler.compile(source,{language,args});if(token!==runToken)return;
     compiledArtifact=result.artifact||result.wasm;$('exportBuildBtn').disabled=false;advanceBuild('start',.5);
-    if(result.diagnostics)appendLog(result.diagnostics+'\n');appendLog(`Compiled successfully in ${(result.elapsedMs/1000).toFixed(2)} s.\n`);
+    const diagnostics=result.diagnostics?cleanDiagnostics(result.diagnostics):'';appendDiagnostic(diagnostics&&diagnostics+'\n');appendLog(`Compiled successfully in ${(result.elapsedMs/1000).toFixed(2)} s.\n`);for(const hint of programHints(source))appendLog(`${hint}\n`);
     resetCanvas();const canvas=$('canvas');
     runner=new Runner(canvas,{
       stdout:text=>{if(token===runToken)appendLog(text);},
-      onResize:size=>{if(token!==runToken)return;outputWidth=size.width;outputHeight=size.height;$('canvasSize').textContent=`${size.width} × ${size.height}`;$('canvasMount').style.aspectRatio=`${size.width}/${size.height}`;canvas.style.aspectRatio=`${size.width}/${size.height}`;$('canvasMount').style.setProperty('--canvas-ratio',size.width/size.height);},
-      onFrame:stats=>{if(token!==runToken)return;$('canvasPlaceholder').hidden=true;if(stats?.active===false)return;$('statusLed').className='status-led running';if(!busy)$('statusText').textContent=editor.getValue()===lastCode?'Running':'Edited · run to update';},
-      onDiagnostic:message=>{if(token===runToken)appendLog(`Graphics: ${message}\n`);},
+      onResize:size=>{if(token!==runToken)return;outputWidth=size.width;outputHeight=size.height;$('canvasSize').textContent=`${size.width} × ${size.height}`;$('canvasMount').style.aspectRatio=`${size.width}/${size.height}`;canvas.style.aspectRatio=`${size.width}/${size.height}`;$('canvasMount').style.setProperty('--canvas-ratio',size.width/size.height);mirror.update();},
+      onFrame:stats=>{if(token!==runToken)return;hadFrame=true;$('canvasPlaceholder').hidden=true;if(stats?.active===false)return;$('statusLed').className='status-led running';if(!busy)$('statusText').textContent=editor.getValue()===lastCode?'Running':'Edited · run to update';},
+      onDiagnostic:message=>{if(token!==runToken)return;const text=`Graphics: ${stripAnsi(message).trim()}`;if(text===lastDiagnostic)return;lastDiagnostic=text;appendLog(`${text}\n`);},
       onError:message=>handleFailure(new Error(message),token),
       onTitle:title=>{if(token!==runToken)return;$('windowTitle').textContent=title;$('windowTitle').title=title;canvas.setAttribute('aria-label',`${title}. Click to focus for keyboard and mouse interaction.`);mirror.update();},
       onMenu:menu=>{if(token===runToken){showMenu(menu);mirror.menu(menu);}},
-      onLoopEnd:()=>{if(token!==runToken)return;active=false;$('statusText').textContent='Finished (0)';$('statusLed').className='status-led';setBusy(false);mirror.update();},
-      onExit:code=>{if(token!==runToken)return;appendLog(`\nProgram exited with code ${code}.\n`);$('statusText').textContent=`Exited (${code})`;active=false;setBusy(false);}
+      onLoopEnd:()=>{if(token!==runToken)return;active=false;if(exitCode===null){$('statusText').textContent='Finished (0)';$('statusLed').className='status-led';}setBusy(false);mirror.update();},
+      onExit:code=>{if(token!==runToken)return;exitCode=Number.isFinite(Number(code))?Number(code):0;appendLog(`\nProgram exited with code ${exitCode}.\n`);$('statusText').textContent=`Exited (${exitCode})`;$('statusLed').className=exitCode===0?'status-led':'status-led error';active=false;setBusy(false);mirror.update();}
     });
     attachCanvasEvents(canvas);active=true;$('statusText').textContent='Starting program';setBusy(false);$('stopBtn').disabled=false;
     const started=await runner.run(result.artifact||result.wasm,{stdin:$('stdin').value});if(token!==runToken)return;
-    $('canvasPlaceholder').hidden=true;active=started.active;finishBuild(active?'running':'done');
-    $('statusText').textContent=active?'Running':`Finished (${started.exitCode??0})`;$('statusLed').className=active?'status-led running':'status-led';
-    appendLog(active?'Program started. Click the canvas for keyboard and mouse controls.\n':'Program finished.\n');
+    active=Boolean(started.active)&&exitCode===null;finishBuild(active?'running':'done');
+    if(active){$('statusText').textContent='Running';$('statusLed').className='status-led running';appendLog('Program started. Click the canvas for keyboard and mouse controls.\n');}
+    else{
+      // A clean exit stays neutral; a nonzero exit reported by onExit is not overwritten.
+      if(exitCode===null){const code=Number(started.exitCode??0);$('statusText').textContent=`Finished (${code})`;$('statusLed').className=code?'status-led error':'status-led';appendLog('Program finished.\n');}
+      // Console-only programs: show their printf/cout output instead of an empty canvas.
+      if(!hadFrame)window.dispatchEvent(new CustomEvent('gllab:view',{detail:{view:'console'}}));
+    }
+    mirror.update();
   }catch(error){handleFailure(error,token);}finally{if(token===runToken)setBusy(false);}
 }
 function stop(log=true){runToken++;if(busy)compiler.stop();runner?.stop();runner=null;active=false;setBusy(false);resetBuild();$('canvasMenu').hidden=true;$('statusLed').className='status-led';if(log){$('statusText').textContent='Stopped';appendLog('\nStopped. Download or copy important code to keep it.\n');}mirror.update();}
 function resetCanvas(){outputGeneration++;$('windowTitle').textContent='Graphics output';$('windowTitle').removeAttribute('title');const old=$('canvas');const canvas=document.createElement('canvas');canvas.id='canvas';canvas.width=500;canvas.height=500;canvas.tabIndex=0;canvas.setAttribute('aria-label','OpenGL graphics output');old.replaceWith(canvas);outputWidth=500;outputHeight=500;$('canvasSize').textContent='500 × 500';$('canvasMount').style.aspectRatio='1';$('canvasMount').style.setProperty('--canvas-ratio',1);mirror.update();}
 function attachCanvasEvents(canvas){bindCanvasInput(canvas,event=>{lastMouse={x:event.x,y:event.y};runner?.handleEvent(event);},{pointerDown:()=>{$('canvasMenu').hidden=true;},editorShortcuts:true});}
-function showMenu(menu){const popup=$('canvasMenu');popup.replaceChildren();for(const item of menu.items){const button=document.createElement('button');button.textContent=item.label+(item.sub?' >':'');button.setAttribute('role','menuitem');button.addEventListener('click',()=>{if(item.sub){runner?.handleEvent({type:'menuOpen',menu:item.sub,x:menu.x,y:menu.y});}else{runner?.handleEvent({type:'menu',menu:menu.menu,value:item.value});popup.hidden=true;$('canvas').focus();}});popup.append(button);}popup.setAttribute('role','menu');const canvas=$('canvas').getBoundingClientRect(),surround=$('canvasSurround').getBoundingClientRect();popup.style.left=`${Math.min(surround.width-170,Math.max(5,canvas.left-surround.left+menu.x/outputWidth*canvas.width))}px`;popup.style.top=`${Math.min(surround.height-180,Math.max(5,canvas.top-surround.top+menu.y/outputHeight*canvas.height))}px`;popup.hidden=false;popup.querySelector('button')?.focus();}
+function showMenu(menu){const popup=$('canvasMenu');popup.replaceChildren();for(const item of menu.items){const button=document.createElement('button');button.textContent=item.label+(item.sub?' >':'');button.setAttribute('role','menuitem');button.addEventListener('click',()=>{if(item.sub){runner?.handleEvent({type:'menuOpen',menu:item.sub,x:menu.x,y:menu.y});}else{runner?.handleEvent({type:'menu',menu:menu.menu,value:item.value});popup.hidden=true;$('canvas').focus();}});popup.append(button);}popup.setAttribute('role','menu');const canvas=$('canvas').getBoundingClientRect(),surround=$('canvasSurround').getBoundingClientRect();popup.style.left=`${Math.max(5,Math.min(surround.width-170,canvas.left-surround.left+menu.x/outputWidth*canvas.width))}px`;popup.style.top=`${Math.max(5,Math.min(surround.height-180,canvas.top-surround.top+menu.y/outputHeight*canvas.height))}px`;popup.hidden=false;popup.querySelector('button')?.focus();}
 function downloadBlob(blob,name){const url=URL.createObjectURL(blob);const link=document.createElement('a');link.href=url;link.download=name;link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
 function markRetained(target){const kept=snapshot(target.value.code,target.value.language);if(target.lab===current){retained=kept;saveDraft();}else{const draft=readDraft(target.lab);if(draft&&sameSnapshot(draft,target.value))write(storageKey(target.lab.id),JSON.stringify({...draft,retained:kept}));}}
 function backupTarget(){return {lab:current,value:sourceSnapshot()};}
@@ -272,18 +350,35 @@ $('language').addEventListener('change',()=>{updateLanguage();saveDraft();});$('
 $('newBtn').addEventListener('click',()=>selectLab(custom));
 document.querySelector('.skip-link').addEventListener('click',event=>{event.preventDefault();$('main').focus();});
 $('lessonToggle').addEventListener('click',()=>{const open=$('lessonNotes').hidden;$('lessonNotes').hidden=!open;$('lessonToggle').setAttribute('aria-expanded',String(open));editor.refresh();});
-$('clearConsole').addEventListener('click',()=>{$('consoleOutput').textContent='';$('consoleOutput').classList.remove('error');});
+$('clearConsole').addEventListener('click',()=>{resetLog();$('consoleOutput').classList.remove('error');mirror.update();});
+$('consoleOutput').addEventListener('click',e=>{const link=e.target.closest?.('.console-link');if(link)jumpToSource(Number(link.dataset.line),Number(link.dataset.col));});
 $('importBtn').addEventListener('click',()=>$('fileInput').click());$('fileInput').addEventListener('change',async e=>{const file=e.target.files[0];if(!file)return;try{if(file.size>1024*1024){toast('Please open a source file smaller than 1 MB.');return;}const source=await file.text(),language=/\.c$/i.test(file.name)?'c':'cpp';const draft=current===custom?sourceSnapshot():readDraft(custom);if(draft&&!sameSnapshot(draft,snapshot(source,language))&&!await guardReplacement({lab:custom,value:draft},'Opening this file will replace your personal program. Download or copy that program first, or keep it.'))return;selectLab(custom,{source,language});toast(`Opened ${file.name}`);}catch{toast('This file could not be opened. Your current code is still here.');}finally{e.target.value='';}});
 $('resetBtn').addEventListener('click',()=>$('resetDialog').showModal());$('cancelReset').addEventListener('click',()=>$('resetDialog').close());$('confirmReset').addEventListener('click',()=>{editor.setValue(current.code);saveDraft();$('resetDialog').close();toast(current.id==='custom'?'Starter program restored.':'Original example restored.');});
 $('resetDownloadBtn').addEventListener('click',downloadSource);$('resetCopyBtn').addEventListener('click',copyCode);
 $('replaceDownloadBtn').addEventListener('click',()=>{if(replacement)downloadTarget(replacement);});$('replaceCopyBtn').addEventListener('click',()=>{if(replacement)copyTarget(replacement);});$('cancelReplace').addEventListener('click',()=>finishReplacement(false));$('confirmReplace').addEventListener('click',()=>finishReplacement(true));$('replaceDialog').addEventListener('cancel',e=>{e.preventDefault();finishReplacement(false);});
 for(const id of ['helpBtn','shortcutsBtn'])$(id).addEventListener('click',()=>$('guideDialog').showModal());$('closeGuide').addEventListener('click',()=>$('guideDialog').close());
-for(const id of ['guideDialog','resetDialog'])$(id).addEventListener('click',e=>{if(e.target===$(id)){const r=$(id).getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)$(id).close();}});
+for(const id of ['guideDialog','resetDialog','compilerOptionsDialog'])$(id).addEventListener('click',e=>{if(e.target===$(id)){const r=$(id).getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)$(id).close();}});
 $('fontDown').addEventListener('click',()=>changeFont(-1));$('fontUp').addEventListener('click',()=>changeFont(1));function changeFont(delta){fontSize=Math.max(11,Math.min(22,fontSize+delta));editor.getWrapperElement().style.fontSize=`${fontSize}px`;write('gllab:fontSize',String(fontSize));editor.refresh();toast(`Code size ${fontSize} px`);}
 $('wrapBtn').addEventListener('click',()=>{const on=!preferredWrap;setWrap(on);write('gllab:wrap',String(on));editor.refresh();toast(on?($('editorHost').clientWidth<360?'Wrap enabled for wider panes. Narrow panes scroll sideways.':'Long lines wrap.'):'Long lines scroll sideways.');});
 $('fullscreenBtn').addEventListener('click',async()=>{try{if(document.fullscreenElement)await document.exitFullscreen();else await $('canvasSurround').requestFullscreen();}catch{toast('Fullscreen is unavailable in this browser.');}});
 $('snapshotBtn').addEventListener('click',async()=>{if(!runner){toast('Run a graphics program before saving an image.');return;}try{const blob=await runner.snapshot();downloadBlob(blob,filename().replace(/\.(cpp|c)$/,'.png'));toast('Graphics image downloaded.');}catch(error){toast(error.message);}});
-document.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Enter'){e.preventDefault();if(!busy)run();}if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='s'){e.preventDefault();downloadSource();}if(e.key==='Escape'){$('canvasMenu').hidden=true;if($('sidebar').contains(e.target))setLibraryVisible(false);}});
+document.addEventListener('keydown',e=>{
+  const shortcut=(e.ctrlKey||e.metaKey)&&!e.altKey;
+  if(shortcut&&e.key==='Enter'){
+    if(e.defaultPrevented)return;e.preventDefault();
+    const dialog=document.querySelector('dialog[open]');
+    if(dialog){if(dialog.id!=='compilerOptionsDialog')return;dialog.close();}
+    if(!busy)run();return;
+  }
+  if(shortcut&&e.key.toLowerCase()==='s'){if(e.defaultPrevented)return;e.preventDefault();downloadSource();return;}
+  if(e.key==='Escape'){if(!$('canvasMenu').hidden){$('canvasMenu').hidden=true;$('canvas').focus();}if($('sidebar').contains(e.target))setLibraryVisible(false);}
+});
+$('canvasMenu').addEventListener('keydown',e=>{
+  if(!['ArrowDown','ArrowUp','Home','End'].includes(e.key))return;
+  const items=Array.from($('canvasMenu').querySelectorAll('button'));if(!items.length)return;
+  const index=items.indexOf(document.activeElement),next={ArrowDown:index+1,ArrowUp:index<0?items.length-1:index-1,Home:0,End:items.length-1}[e.key];
+  e.preventDefault();items[(next+items.length)%items.length].focus();
+});
 document.addEventListener('pointerdown',e=>{if(!$('canvasMenu').contains(e.target)&&e.target!==$('canvas'))$('canvasMenu').hidden=true;});
 window.addEventListener('beforeunload',e=>{saveDraft();if(hasUnbackedWork()){e.preventDefault();e.returnValue='';}});
 window.addEventListener('pagehide',()=>{saveDraft();setLibraryVisible(false);});
@@ -312,7 +407,7 @@ document.addEventListener('keydown', event => {
 $('stdin').addEventListener('input',()=>{$('inputState').hidden=!$('stdin').value.trim();});
 $('inputToggle').addEventListener('click',()=>{const open=$('inputPanel').hidden;$('inputPanel').hidden=!open;$('consoleOutput').hidden=open;$('inputToggle').setAttribute('aria-expanded',String(open));if(open)$('stdin').focus();});
 
-$('compilerOptionsBtn').addEventListener('click',()=>$('compilerOptionsDialog').showModal());
+$('compilerOptionsBtn').addEventListener('click',()=>{if(!$('compilerOptionsDialog').open)$('compilerOptionsDialog').showModal();});
 $('closeCompilerOptions').addEventListener('click',()=>$('compilerOptionsDialog').close());
 $('exportBuildBtn').addEventListener('click',()=>{
   const files=compiledArtifact?.files;
@@ -322,3 +417,19 @@ $('exportBuildBtn').addEventListener('click',()=>{
 });
 
 $('compilerFlags').addEventListener('input',()=>{$('compilerFlags').setCustomValidity('');$('compilerFlags').removeAttribute('aria-invalid');});
+
+// Once the page is idle, load the compiler quietly so the first Run starts sooner.
+// Status and console stay unchanged until the visitor runs something.
+function prewarmCompiler(){
+  const connection=navigator.connection;
+  if(compiler.ready||busy||lastCode||connection?.saveData||/(^|-)2g$/.test(connection?.effectiveType||''))return;
+  let task;
+  try{task=compiler.prewarm?compiler.prewarm():compiler.init(()=>{});}catch{return;}
+  Promise.resolve(task).then(()=>{
+    if(!compiler.ready||busy||lastCode||logQueue.length)return;
+    const output=$('consoleOutput');
+    if(output.textContent.includes(loadHint)){output.textContent=output.textContent.replace(loadHint,readyHint);mirror.update();}
+  },()=>{});
+}
+function schedulePrewarm(){setTimeout(()=>{if(window.requestIdleCallback)requestIdleCallback(prewarmCompiler,{timeout:4000});else prewarmCompiler();},800);}
+if(document.readyState==='complete')schedulePrewarm();else window.addEventListener('load',schedulePrewarm,{once:true});

@@ -1,4 +1,4 @@
-import {bindCanvasInput} from './emscripten-adapter.js?v=8';
+import {bindCanvasInput} from './emscripten-adapter.js?v=9';
 const $ = id => document.getElementById(id);
 const session = new URLSearchParams(location.hash.slice(1)).get('session');
 const channel = 'gllab-output-v1', parent = window.opener;
@@ -35,13 +35,14 @@ window.addEventListener('message', async ({origin, source, data}) => {
     if (!wasConnected) requestFrame(0);
   } else if (data.type === 'frame' && data.blob instanceof Blob && data.generation === generation && !drawing) {
     drawing = true; const started = performance.now(), currentGeneration = generation;
-    try {const image = await createImageBitmap(data.blob);if (connected && currentGeneration === generation) context.drawImage(image,0,0,canvas.width,canvas.height);image.close();} catch {$('status').textContent = 'Unable to display this frame. Return to the editor output.';}
+    try {const image = await createImageBitmap(data.blob);if (connected && currentGeneration === generation) {context.clearRect(0,0,canvas.width,canvas.height);context.drawImage(image,0,0,canvas.width,canvas.height);}image.close();} catch {$('status').textContent = 'Unable to display this frame. Return to the editor output.';}
     finally {drawing = false;requestFrame(Math.max(0,67-(performance.now()-started)));}
   } else if (data.type === 'no-frame' || data.type === 'frame') requestFrame(100);
   else if (data.type === 'menu' && data.menu && Array.isArray(data.menu.items)) showMenu(data.menu);
 });
 $('stop').addEventListener('click', () => send('stop'));
 document.addEventListener('pointerdown', e => {if (!$('menu').contains(e.target) && e.target !== canvas) $('menu').hidden = true;});
+document.addEventListener('keydown', e => {if (e.key === 'Escape' && !$('menu').hidden) {$('menu').hidden = true;canvas.focus();}});
 window.addEventListener('pagehide', () => send('closed'));
 window.addEventListener('pageshow', () => send('ready'));
 setInterval(() => {if (!parent || parent.closed) disconnect();else send(connected?'heartbeat':'ready');},1000);

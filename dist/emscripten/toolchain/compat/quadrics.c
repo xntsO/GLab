@@ -11,7 +11,16 @@ GLUquadric *gluNewQuadric(void) {
 }
 void gluDeleteQuadric(GLUquadric *q){free(q);}
 void gluQuadricDrawStyle(GLUquadric *q,GLenum v){
-  if(v!=GLU_POINT&&v!=GLU_LINE&&v!=GLU_FILL) { EM_ASM({throw new Error('GLU_SILHOUETTE quadrics are unsupported; use GLU_LINE, GLU_POINT or GLU_FILL.');});return; }
+  if(v==GLU_SILHOUETTE){
+    EM_ASM({console.warn('GLU_SILHOUETTE quadrics are approximated with GLU_LINE in GL Lab.');});
+    if(q)q->style=GLU_LINE;
+    return;
+  }
+  if(v!=GLU_POINT&&v!=GLU_LINE&&v!=GLU_FILL){
+    EM_ASM({console.warn('Invalid quadric draw style; falling back to GLU_FILL.');});
+    if(q)q->style=GLU_FILL;
+    return;
+  }
   if(q)q->style=v;
 }
 void gluQuadricNormals(GLUquadric *q,GLenum v){
@@ -23,6 +32,7 @@ void gluQuadricOrientation(GLUquadric *q,GLenum v){
   if(q)q->orientation=v;
 }
 void gluQuadricTexture(GLUquadric *q,GLboolean v){if(q)q->texture=v;}
+void gluQuadricCallback(GLUquadric *q,GLenum which,_GLUfuncptr fn){(void)q;(void)which;(void)fn;}
 typedef struct {GLdouble x,y,z,nx,ny,nz;} Vertex;
 typedef Vertex (*Surface)(GLdouble,GLdouble,const GLdouble *);
 static void emit(GLUquadric *q,Surface surface,GLdouble u,GLdouble v,const GLdouble *args){

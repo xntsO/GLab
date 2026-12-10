@@ -154,7 +154,8 @@ kbd{font:inherit}
 .cm-s-default .cm-operator{color:var(--muted)}
 .CodeMirror-matchingbracket{color:var(--ink)!important;background:var(--selection);outline:1px solid var(--accent)}
 .compile-error-line{background:color-mix(in srgb,var(--error) 18%,transparent)}
-.compile-error-gutter{color:var(--error)!important}
+.compile-error-gutter{color:var(--error)!important;box-shadow:inset 3px 0 var(--error)}
+.compile-error-gutter .CodeMirror-linenumber{color:var(--error)!important;font-weight:700}
 
 /* Console and standard input */
 .console{grid-area:console;display:flex;flex-direction:column;min-height:0;background:var(--editor);border-top:1px solid var(--line);border-right:1px solid var(--line)}
@@ -164,8 +165,11 @@ kbd{font:inherit}
 .input-toggle{border:1px solid var(--line);gap:6px}
 .input-toggle[aria-expanded=true]{background:var(--selection);border-color:var(--accent);color:var(--ink)}
 .input-state>span:first-child{display:block;width:7px;height:7px;border-radius:50%;background:var(--accent)}
-#consoleOutput{flex:1;min-height:0;margin:0;padding:12px 16px;overflow:auto;font:13px/1.65 var(--font-code);color:var(--muted);white-space:pre;word-break:normal;overflow-wrap:normal}
+#consoleOutput{flex:1;min-height:0;margin:0;padding:12px 16px;overflow:auto;font:13px/1.65 var(--font-code);color:var(--muted);white-space:pre-wrap;word-break:normal;overflow-wrap:anywhere}
 #consoleOutput.error{color:var(--error)}
+#consoleOutput .console-link{display:inline;margin:0;padding:0 1px;border-radius:3px;font:inherit;line-height:inherit;color:var(--accent);text-decoration:underline;text-decoration-thickness:1px;text-underline-offset:2px;white-space:inherit;cursor:pointer;vertical-align:baseline}
+#consoleOutput .console-link:hover{background:var(--hover);text-decoration-thickness:2px}
+#consoleOutput .console-link:focus-visible{outline-offset:1px}
 #inputPanel{flex:1;min-height:0;display:flex;flex-direction:column;gap:8px;padding:12px 16px}
 #inputPanel label{font-size:13px;color:var(--muted)}
 #stdin{flex:1;min-height:56px;width:100%;resize:none;padding:10px;border:1px solid var(--line-strong);border-radius:7px;background:var(--editor);font:14px/1.6 var(--font-code)}

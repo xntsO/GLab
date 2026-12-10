@@ -18,8 +18,9 @@ var GLLabMenuLibrary = {
           if(menu && menu.callback) {var callback=menu.callback; {{{ makeDynCall('vi','callback') }}}(event.value);_glutPostRedisplay();}
           return true;
         }
-        if(event.type==='mouse' && event.state===0 && GLLabMenus.attached[event.button]) {
-          GLLabMenus.show(GLLabMenus.attached[event.button],event.x,event.y);return true;
+        if(event.type==='mouse' && GLLabMenus.attached[event.button]) {
+          if(event.state===0) GLLabMenus.show(GLLabMenus.attached[event.button],event.x,event.y);
+          return true;
         }
         return false;
       };
@@ -32,14 +33,14 @@ var GLLabMenuLibrary = {
   glutGetMenu__deps: ['$GLLabMenus'], glutGetMenu: function(){return GLLabMenus.current;},
   glutSetMenu__deps: ['$GLLabMenus'], glutSetMenu: function(id){GLLabMenus.current=id;},
   glutAddMenuEntry__deps: ['$GLLabMenus'],
-  glutAddMenuEntry: function(label,value){GLLabMenus.menus[GLLabMenus.current].items.push({label:UTF8ToString(label),value:value});},
+  glutAddMenuEntry: function(label,value){var m=GLLabMenus.menus[GLLabMenus.current];if(m)m.items.push({label:UTF8ToString(label),value:value});},
   glutAddSubMenu__deps: ['$GLLabMenus'],
-  glutAddSubMenu: function(label,sub){GLLabMenus.menus[GLLabMenus.current].items.push({label:UTF8ToString(label),sub:sub});},
+  glutAddSubMenu: function(label,sub){var m=GLLabMenus.menus[GLLabMenus.current];if(m)m.items.push({label:UTF8ToString(label),sub:sub});},
   glutChangeToMenuEntry__deps: ['$GLLabMenus'],
-  glutChangeToMenuEntry: function(item,label,value){GLLabMenus.menus[GLLabMenus.current].items[item-1]={label:UTF8ToString(label),value:value};},
+  glutChangeToMenuEntry: function(item,label,value){var m=GLLabMenus.menus[GLLabMenus.current];if(m&&item>=1&&item<=m.items.length)m.items[item-1]={label:UTF8ToString(label),value:value};},
   glutChangeToSubMenu__deps: ['$GLLabMenus'],
-  glutChangeToSubMenu: function(item,label,sub){GLLabMenus.menus[GLLabMenus.current].items[item-1]={label:UTF8ToString(label),sub:sub};},
-  glutRemoveMenuItem__deps: ['$GLLabMenus'], glutRemoveMenuItem: function(item){GLLabMenus.menus[GLLabMenus.current].items.splice(item-1,1);},
+  glutChangeToSubMenu: function(item,label,sub){var m=GLLabMenus.menus[GLLabMenus.current];if(m&&item>=1&&item<=m.items.length)m.items[item-1]={label:UTF8ToString(label),sub:sub};},
+  glutRemoveMenuItem__deps: ['$GLLabMenus'], glutRemoveMenuItem: function(item){var m=GLLabMenus.menus[GLLabMenus.current];if(m&&item>=1&&item<=m.items.length)m.items.splice(item-1,1);},
   glutAttachMenu__deps: ['$GLLabMenus'], glutAttachMenu: function(button){GLLabMenus.attached[button]=GLLabMenus.current;},
   glutDetachMenu__deps: ['$GLLabMenus'], glutDetachMenu: function(button){delete GLLabMenus.attached[button];},
   glutGetWindow: function(){return 1;},

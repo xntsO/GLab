@@ -515,7 +515,7 @@ int main(int argc, char** argv) {
     glutInit(&argc,argv);
     glutInitDisplayMode(GLUT_DOUBLE | GLUT_RGB);
     glutInitWindowSize(WIDTH,HEIGHT);
-    glutCreateWindow("OOP Snake | GLab");
+    glutCreateWindow("OOP Snake | GL Lab");
     glClearColor(.02f,.03f,.05f,1);
     glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
     // Static storage survives Emscripten returning from main to its event loop.

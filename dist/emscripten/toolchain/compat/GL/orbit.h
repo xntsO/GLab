@@ -56,7 +56,7 @@ static inline int orbitInvert(const float m[16], float out[16]) {
         float pivot;
         for (r = c + 1; r < 4; r++)
             if ((a[r][c] < 0 ? -a[r][c] : a[r][c]) > (a[best][c] < 0 ? -a[best][c] : a[best][c])) best = r;
-        if (a[best][c] == 0.0f) return 0;
+        if ((a[best][c] < 0.0f ? -a[best][c] : a[best][c]) < 1e-12f) return 0;
         for (k = 0; k < 8; k++) { float t = a[c][k]; a[c][k] = a[best][k]; a[best][k] = t; }
         pivot = a[c][c];
         for (k = 0; k < 8; k++) a[c][k] /= pivot;
@@ -106,7 +106,7 @@ static inline void orbitReset(void) {
 static inline void orbitMoveBy(int dx, int dy) {
     float clip[4], ndc[4], world[4];
     int r, k;
-    if (!orbitHaveView) return;
+    if (!orbitHaveView || orbitViewport[2] <= 0 || orbitViewport[3] <= 0) return;
     for (r = 0; r < 4; r++)
         clip[r] = orbitView[r]*orbitPan[0] + orbitView[4 + r]*orbitPan[1] + orbitView[8 + r]*orbitPan[2] + orbitView[12 + r];
     if (clip[3] <= 0.0f) return;

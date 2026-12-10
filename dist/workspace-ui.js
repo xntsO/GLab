@@ -56,8 +56,15 @@ for (const button of viewButtons) {
 }
 
 // Compiler actions may select the useful mobile view without taking keyboard focus.
+// On wider screens a hidden console reappears for errors and console-only output.
 window.addEventListener('gllab:view', event => {
-  if (mobile.matches) selectView(event.detail?.view);
+  const view = event.detail?.view;
+  if (mobile.matches) selectView(view);
+  else if (view === 'console' && !layout.console) {
+    layout.console = true;
+    beforeFocus = null;
+    applyLayout();
+  }
 });
 mobile.addEventListener('change', refreshEditor);
 window.addEventListener('resize', refreshEditor);

@@ -1,8 +1,8 @@
 // Teaching examples, including adaptations of the COMP 461 OpenGL lab manual.
 // Every code string is a complete C/C++ GLUT program; the browser runtime
 // supplies the legacy graphics API.
-import {header, program2D, snake} from './programs.js?v=1';
-export {starter} from './programs.js?v=1';
+import {header, program2D, snake} from './programs.js?v=2';
+export {starter} from './programs.js?v=2';
 
 // GL Lab's drag-to-rotate helper (dist/emscripten/toolchain/compat/GL/orbit.h).
 const orbitHeader = '#include <GL/orbit.h>  /* GL Lab: click and drag to move in 3D */\n';
@@ -259,7 +259,7 @@ void circleMidPoint(GLint xc, GLint yc, GLint radius) {
     rotate(vertices, 3, theta, rotated);
     glColor3f(1,1,0); triangle(rotated);`, { title: '2D transformations with arithmetic', width: 700, height: 600, bounds: '-300.0, 600.0, -100.0, 600.0', extra: `#include <math.h>
 
-struct Point { GLfloat x, y; };
+typedef struct { GLfloat x, y; } Point;
 void translate(Point *v, int n, GLfloat tx, GLfloat ty) {
     for (int k=0; k<n; k++) { v[k].x += tx; v[k].y += ty; }
 }

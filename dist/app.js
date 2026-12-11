@@ -155,18 +155,22 @@ function updateLessonControls() {
   $('lessonToggle').setAttribute('aria-expanded', 'false');
   $('lessonNotes').hidden = true;
 }
+let libraryOpenedAt = 0;
 function setLibraryVisible(visible) {
   const sidebar = $('sidebar');
   const wasVisible = !sidebar.hidden;
   if (wasVisible === visible) return;
   const restoreFocus = sidebar.contains(document.activeElement) || document.activeElement === $('lessonToggle');
-  if (visible) focusBeforeLibrary = document.activeElement;
+  if (visible) {
+    focusBeforeLibrary = document.activeElement;
+    libraryOpenedAt = performance.now();
+  }
   sidebar.hidden = !visible;
   updateLessonControls();
   $('fileName').textContent = filename();
   renderLibrary();
   if (visible) {
-    $('labSearch').focus();
+    if (!matchMedia('(pointer: coarse)').matches) $('labSearch').focus();
     if (!catalog) loadCatalog().then(renderLibrary).catch(() => {
       if (!sidebar.hidden) $('labList').textContent = 'Could not load the examples. Reload the page to try again.';
     });
@@ -379,7 +383,7 @@ $('canvasMenu').addEventListener('keydown',e=>{
   const index=items.indexOf(document.activeElement),next={ArrowDown:index+1,ArrowUp:index<0?items.length-1:index-1,Home:0,End:items.length-1}[e.key];
   e.preventDefault();items[(next+items.length)%items.length].focus();
 });
-document.addEventListener('pointerdown',e=>{if(!$('canvasMenu').contains(e.target)&&e.target!==$('canvas'))$('canvasMenu').hidden=true;});
+document.addEventListener('pointerdown',e=>{if(!$('canvasMenu').contains(e.target)&&e.target!==$('canvas'))$('canvasMenu').hidden=true;if(!$('sidebar').hidden&&matchMedia('(max-width: 760px)').matches&&performance.now()-libraryOpenedAt>300&&!$('sidebar').contains(e.target))setLibraryVisible(false);});
 window.addEventListener('beforeunload',e=>{saveDraft();if(hasUnbackedWork()){e.preventDefault();e.returnValue='';}});
 window.addEventListener('pagehide',()=>{saveDraft();setLibraryVisible(false);});
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='hidden')saveDraft();});
@@ -403,6 +407,49 @@ document.addEventListener('keydown', event => {
   event.stopPropagation();
   if (!event.repeat) setLibraryVisible($('sidebar').hidden);
 }, true);
+
+// Three-finger horizontal swipe on touch devices toggles the library without affecting scrolling.
+let librarySwipe = null;
+document.addEventListener('touchstart', event => {
+  if (event.touches.length !== 3) {
+    if (event.touches.length > 3) librarySwipe = null;
+    return;
+  }
+  librarySwipe = {
+    started: performance.now(),
+    points: Array.from(event.touches, t => ({id: t.identifier, x: t.clientX, y: t.clientY})),
+    matched: false
+  };
+}, {passive: true});
+document.addEventListener('touchmove', event => {
+  if (!librarySwipe) return;
+  if (event.touches.length !== 3 || performance.now() - librarySwipe.started > 1500) {
+    librarySwipe = null;
+    return;
+  }
+  const moves = librarySwipe.points.map(start => {
+    const touch = Array.from(event.touches).find(t => t.identifier === start.id);
+    return touch ? {x: touch.clientX - start.x, y: touch.clientY - start.y} : null;
+  });
+  if (moves.some(move => !move)) { librarySwipe = null; return; }
+  const direction = Math.sign(moves[0].x);
+  if (!direction) return;
+  librarySwipe.matched = moves.every(move =>
+    Math.abs(move.x) >= 45 &&
+    Math.sign(move.x) === direction &&
+    Math.abs(move.y) <= 80 &&
+    Math.abs(move.x) >= Math.abs(move.y) * 1.25
+  );
+}, {passive: true});
+document.addEventListener('touchend', event => {
+  if (librarySwipe?.matched && performance.now() - librarySwipe.started <= 1500) {
+    librarySwipe = null;
+    setLibraryVisible($('sidebar').hidden);
+    return;
+  }
+  if (event.touches.length < 3) librarySwipe = null;
+}, {passive: true});
+document.addEventListener('touchcancel', () => { librarySwipe = null; }, {passive: true});
 
 $('stdin').addEventListener('input',()=>{$('inputState').hidden=!$('stdin').value.trim();});
 $('inputToggle').addEventListener('click',()=>{const open=$('inputPanel').hidden;$('inputPanel').hidden=!open;$('consoleOutput').hidden=open;$('inputToggle').setAttribute('aria-expanded',String(open));if(open)$('stdin').focus();});

@@ -1,6 +1,6 @@
-import {createCompiler} from './emscripten/toolchain/compiler-client.js';
+import {createCompiler} from './emscripten/toolchain/compiler-client.js?v=10';
 import {installGL4ES, gl4esLinkArguments} from './emscripten/runtime/build-gl4es.js?v=2';
-import {installLegacyGL, legacyGLLinkArguments} from './emscripten/toolchain/legacy-gl.js?v=5';
+import {installLegacyGL, legacyGLLinkArguments} from './emscripten/toolchain/legacy-gl.js?v=6';
 
 const runtimeArgs = [
   '-sMODULARIZE=1', '-sEXPORT_NAME=GLLabModule', '-sINVOKE_RUN=0',
@@ -72,12 +72,17 @@ const compatibilityHeaders=[
 // --- Compiled Artifact Cache (In-Memory LRU + Persistent IndexedDB) ---
 const CACHE_VERSION = 'gllab-build-cache-v2';
 const IDB_NAME = 'gllab-build-cache-v1';
+const IDB_VERSION = 2;
 const IDB_STORE = 'artifacts';
+const IDB_META_STORE = 'meta';
 const MAX_MEM_ENTRIES = 20;
+const MAX_MEM_BYTES = 24 * 1024 * 1024;
 const MAX_IDB_ENTRIES = 30;
 const MAX_IDB_BYTES = 50 * 1024 * 1024;
 const memoryCache = new Map();
+let memoryCacheBytes = 0;
 let idbPromise = null;
+let idbWriteQueue = Promise.resolve();
 
 function cloneFiles(files) {
   return files.map(file => ({
@@ -113,10 +118,22 @@ async function computeCacheKey(language, source, flags) {
 }
 
 function putMemoryCache(key, entry) {
-  if (memoryCache.has(key)) memoryCache.delete(key);
-  memoryCache.set(key, entry);
-  if (memoryCache.size > MAX_MEM_ENTRIES) {
-    memoryCache.delete(memoryCache.keys().next().value);
+  const sizeBytes = entry.sizeBytes ?? filesByteLength(entry.files);
+  if (sizeBytes > MAX_MEM_BYTES) return;
+  const existing = memoryCache.get(key);
+  if (existing) {
+    memoryCacheBytes -= existing.sizeBytes || 0;
+    memoryCache.delete(key);
+  }
+  const stored = { ...entry, sizeBytes };
+  memoryCache.set(key, stored);
+  memoryCacheBytes += sizeBytes;
+  while (memoryCache.size > MAX_MEM_ENTRIES || memoryCacheBytes > MAX_MEM_BYTES) {
+    const oldestKey = memoryCache.keys().next().value;
+    if (oldestKey === undefined || oldestKey === key) break;
+    const victim = memoryCache.get(oldestKey);
+    memoryCache.delete(oldestKey);
+    memoryCacheBytes = Math.max(0, memoryCacheBytes - (victim?.sizeBytes || 0));
   }
 }
 
@@ -131,28 +148,92 @@ function getMemoryCache(key) {
 function openCacheDb() {
   if (idbPromise) return idbPromise;
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
-  idbPromise = new Promise(resolve => {
+  const pendingOpen = new Promise(resolve => {
     try {
-      const req = indexedDB.open(IDB_NAME, 1);
-      req.onupgradeneeded = () => {
+      const req = indexedDB.open(IDB_NAME, IDB_VERSION);
+      // A previous release can hold v1 open indefinitely. Reuse the same
+      // pending upgrade, since another open request queued behind it will
+      // never receive a blocked event. Builds can continue in memory.
+      let bypassed = false;
+      const bypass = () => {
+        bypassed = true;
+        resolve(null);
+      };
+      const timeout = setTimeout(bypass, 1500);
+      req.onblocked = bypass;
+      req.onupgradeneeded = event => {
         const db = req.result;
+        const tx = req.transaction;
         if (!db.objectStoreNames.contains(IDB_STORE)) {
           db.createObjectStore(IDB_STORE, { keyPath: 'key' });
         }
+        const metaStore = db.objectStoreNames.contains(IDB_META_STORE)
+          ? tx.objectStore(IDB_META_STORE)
+          : db.createObjectStore(IDB_META_STORE, { keyPath: 'key' });
+        if (!metaStore.indexNames.contains('updatedAt')) {
+          metaStore.createIndex('updatedAt', 'updatedAt', { unique: false });
+        }
+        // One-time v1 -> v2 migration: backfill lightweight metadata via streaming cursor.
+        if (event.oldVersion > 0 && event.oldVersion < 2 && db.objectStoreNames.contains(IDB_STORE)) {
+          const cursorReq = tx.objectStore(IDB_STORE).openCursor();
+          cursorReq.onsuccess = () => {
+            const cursor = cursorReq.result;
+            if (!cursor) return;
+            const item = cursor.value;
+            if (item && typeof item.key === 'string') {
+              const sizeBytes = Number.isFinite(item.sizeBytes)
+                ? item.sizeBytes
+                : filesByteLength(Array.isArray(item.files) ? item.files : []);
+              metaStore.put({
+                key: item.key,
+                sizeBytes,
+                updatedAt: Number.isFinite(item.updatedAt) ? item.updatedAt : 0
+              });
+            }
+            cursor.continue();
+          };
+        }
       };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
+      req.onsuccess = () => {
+        clearTimeout(timeout);
+        const db = req.result;
+        const connection = bypassed ? Promise.resolve(db) : pendingOpen;
+        idbPromise = connection;
+        const clearOnClose = () => {
+          if (idbPromise === connection) idbPromise = null;
+        };
+        db.onversionchange = () => {
+          try { db.close(); } catch {}
+          clearOnClose();
+        };
+        db.onclose = clearOnClose;
+        resolve(db);
+      };
+      req.onerror = () => {
+        clearTimeout(timeout);
+        if (idbPromise === pendingOpen) idbPromise = null;
+        resolve(null);
+      };
     } catch {
       resolve(null);
     }
   });
-  return idbPromise;
+  idbPromise = pendingOpen;
+  return pendingOpen;
+}
+
+function touchIdbMeta(db, key, sizeBytes) {
+  if (!db || !db.objectStoreNames.contains(IDB_META_STORE)) return;
+  try {
+    const tx = db.transaction(IDB_META_STORE, 'readwrite');
+    tx.objectStore(IDB_META_STORE).put({ key, sizeBytes, updatedAt: Date.now() });
+  } catch {}
 }
 
 async function getIdbCache(key) {
   const db = await openCacheDb();
   if (!db) return null;
-  return new Promise(resolve => {
+  const record = await new Promise(resolve => {
     try {
       const tx = db.transaction(IDB_STORE, 'readonly');
       const req = tx.objectStore(IDB_STORE).get(key);
@@ -162,52 +243,71 @@ async function getIdbCache(key) {
       resolve(null);
     }
   });
+  if (record && Array.isArray(record.files) && record.files.length >= 2) {
+    const sizeBytes = Number.isFinite(record.sizeBytes) ? record.sizeBytes : filesByteLength(record.files);
+    touchIdbMeta(db, key, sizeBytes);
+  }
+  return record;
 }
 
-async function putIdbCache(key, entry) {
+async function writeAndPruneIdbCache(key, entry) {
+  const sizeBytes = entry.sizeBytes ?? filesByteLength(entry.files);
+  if (sizeBytes > MAX_IDB_BYTES) return;
   const db = await openCacheDb();
   if (!db) return;
   try {
+    const updatedAt = Date.now();
     const record = {
       key,
-      files: cloneFiles(entry.files),
+      files: entry.files,
       diagnostics: entry.diagnostics,
       command: entry.command,
       engine: entry.engine,
-      sizeBytes: filesByteLength(entry.files),
-      updatedAt: Date.now()
+      sizeBytes,
+      updatedAt
     };
+    const hasMeta = db.objectStoreNames.contains(IDB_META_STORE);
     await new Promise(resolve => {
-      const tx = db.transaction(IDB_STORE, 'readwrite');
-      const store = tx.objectStore(IDB_STORE);
-      store.put(record);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-    });
-    // Prune oldest entries if count or total byte budget exceeded
-    await new Promise(resolve => {
-      const tx = db.transaction(IDB_STORE, 'readwrite');
-      const store = tx.objectStore(IDB_STORE);
-      const allReq = store.getAll();
-      allReq.onsuccess = () => {
-        const all = allReq.result || [];
-        let totalBytes = all.reduce((sum, item) => sum + (item.sizeBytes || 0), 0);
-        if (all.length > MAX_IDB_ENTRIES || totalBytes > MAX_IDB_BYTES) {
-          all.sort((a, b) => (a.updatedAt || 0) - (b.updatedAt || 0));
-          let remaining = all.length;
-          for (const item of all) {
-            if (remaining <= MAX_IDB_ENTRIES && totalBytes <= MAX_IDB_BYTES) break;
-            if (item.key === key) continue;
-            store.delete(item.key);
-            totalBytes -= (item.sizeBytes || 0);
-            remaining--;
+      const stores = hasMeta ? [IDB_STORE, IDB_META_STORE] : [IDB_STORE];
+      const tx = db.transaction(stores, 'readwrite');
+      const artifactStore = tx.objectStore(IDB_STORE);
+      artifactStore.put(record);
+      if (hasMeta) {
+        const metaStore = tx.objectStore(IDB_META_STORE);
+        metaStore.put({ key, sizeBytes, updatedAt });
+        // Read ONLY lightweight metadata records (~80 B each), never Wasm artifacts!
+        const metaReq = metaStore.getAll();
+        metaReq.onsuccess = () => {
+          const all = metaReq.result || [];
+          let totalBytes = 0;
+          for (let i = 0; i < all.length; i++) totalBytes += all[i].sizeBytes || 0;
+          if (all.length > MAX_IDB_ENTRIES || totalBytes > MAX_IDB_BYTES) {
+            all.sort((a, b) => (a.updatedAt || 0) - (b.updatedAt || 0));
+            let remaining = all.length;
+            for (let i = 0; i < all.length; i++) {
+              if (remaining <= MAX_IDB_ENTRIES && totalBytes <= MAX_IDB_BYTES) break;
+              const item = all[i];
+              if (item.key === key) continue;
+              artifactStore.delete(item.key);
+              metaStore.delete(item.key);
+              totalBytes -= (item.sizeBytes || 0);
+              remaining--;
+            }
           }
-        }
-      };
+        };
+      }
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
     });
   } catch {}
+}
+
+function putIdbCache(key, entry) {
+  idbWriteQueue = idbWriteQueue
+    .then(() => writeAndPruneIdbCache(key, entry))
+    .catch(() => {});
+  return idbWriteQueue;
 }
 
 /** Compile the editor's original source with the browser Emscripten toolchain. */
@@ -216,9 +316,15 @@ export class Compiler {
     this.ready=false; this.initializing=null; this.onProgress=()=>{};
     this.graphicsInstalled=false; this.graphicsInstalling=null;
     this.lifetime=new AbortController();
-    this.client=createCompiler({onLog:(text,stream)=>{
-      if(stream==='status')this.onProgress(text);
-    }});
+    this.client=createCompiler({
+      onLog:(text,stream)=>{
+        if(stream==='status')this.onProgress(text);
+      },
+      onReset:()=>{
+        this.ready=false;this.initializing=null;
+        this.graphicsInstalled=false;this.graphicsInstalling=null;
+      }
+    });
   }
   async init(onProgress=()=>{}) {
     this.onProgress=onProgress;
@@ -262,7 +368,7 @@ export class Compiler {
   async prewarmGraphics() {
     return this.prewarm({graphics:true});
   }
-  async compile(source,{language='cpp',args=[]}={}) {
+  async compile(source,{language='cpp',args=[],readStarter,rebuild=false}={}) {
     if(typeof source!=='string')throw new Error('Source must be text.');
     if(!['c','cpp'].includes(language))throw new Error('Language must be C or C++.');
     if(!Array.isArray(args)||args.some(arg=>typeof arg!=='string'))throw new Error('Compiler arguments must be strings.');
@@ -279,9 +385,9 @@ export class Compiler {
     const cacheKey=await computeCacheKey(language,source,flags);
     signal.throwIfAborted();
 
-    let cached=getMemoryCache(cacheKey);
+    let cached=rebuild?null:getMemoryCache(cacheKey);
     let cacheHitSource=cached?'memory':null;
-    if(!cached) {
+    if(!rebuild&&!cached) {
       const idbRecord=await getIdbCache(cacheKey);
       signal.throwIfAborted();
       if(idbRecord&&Array.isArray(idbRecord.files)&&idbRecord.files.length>=2) {
@@ -293,6 +399,18 @@ export class Compiler {
         };
         putMemoryCache(cacheKey,cached);
         cacheHitSource='indexeddb';
+      }
+    }
+    if (!rebuild && !cached && !args.length && readStarter && cacheKey.length === 64) {
+      // The editor can supply a shipped build of an unchanged starter. A
+      // miss, offline fetch failure or integrity error falls through to Clang.
+      const files = await readStarter(cacheKey, signal);
+      signal.throwIfAborted();
+      if (files) {
+        cached = {files, diagnostics:'', command:[], engine:'Emscripten/GL4ES'};
+        putMemoryCache(cacheKey, cached);
+        putIdbCache(cacheKey, cached);
+        cacheHitSource = 'starter';
       }
     }
     if(cached) {
@@ -330,7 +448,7 @@ export class Compiler {
     putIdbCache(cacheKey,entry);
 
     const artifact={files:result.files,exportName:'GLLabModule',engine:'Emscripten/GL4ES'};
-    return {artifact,wasm:artifact,diagnostics,elapsedMs:performance.now()-started,command:result.command,engine:artifact.engine,stats:result.stats};
+    return {artifact,wasm:artifact,diagnostics,elapsedMs:performance.now()-started,command:result.command,engine:artifact.engine,stats:result.stats,cacheKey};
   }
   stop() {
     this.lifetime.abort();this.lifetime=new AbortController();

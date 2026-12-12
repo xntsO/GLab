@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Verify compiled starters against fresh Emscripten output</title>
+<pre id="result">Running…</pre>
+<script type="module">
+// Run on a fresh localhost port. This deliberately uses the real compiler.
+import {Compiler} from '../dist/emscripten-compiler.js?v=10';
+import {isStarter, newSource, readStarter} from '../dist/starters.js?v=1';
+const result = document.getElementById('result');
+const compiler = new Compiler();
+const signal = new AbortController().signal;
+const log = [];
+function check(ok, message) { if (!ok) throw new Error(message); }
+
+try {
+  let firstKey;
+  for (const language of ['cpp', 'c']) {
+    for (const kind of ['2d','3d','animation','console']) {
+      const source = newSource(kind, language);
+      check(isStarter(source,language) && !isStarter(source+' ',language), 'Source matching failed.');
+      const fresh = await compiler.compile(source,{language});
+      check(fresh.cacheKey && !fresh.stats?.cacheHit, 'Use a fresh localhost port for each run.');
+      if (kind === '2d') check(fresh.stats?.fastTimings?.bundledRecipe, 'Graphics settings did not match ' + language);
+      firstKey ??= fresh.cacheKey;
+      const shipped = await readStarter(fresh.cacheKey, signal);
+      check(shipped?.length === 2, 'Starter unavailable for ' + kind + ' ' + language);
+      for (const {path, bytes} of shipped) {
+        const built = fresh.artifact.files.find(file => file.path === path)?.bytes;
+        check(built?.length === bytes.length && bytes.every((b,i) => b === built[i]),
+          kind + ' ' + language + ' ' + path + ' differs from the live compiler.');
+      }
+      log.push(kind + ' ' + language + ' matches byte for byte.');
+      result.textContent = log.join('\n');
+    }
+  }
+  const originalFetch = window.fetch;
+  try {
+    let requested = false;
+    window.fetch = async () => new Response(null, {status:404});
+    check(await readStarter(firstKey,signal) === null, 'Missing file should fall back.');
+    window.fetch = async (url, options) => {
+      if (url.pathname.endsWith('.gz')) {
+        requested = true;
+        return new Response(new Uint8Array(1500));
+      }
+      return originalFetch(url, options);
+    };
+    check(await readStarter(firstKey,signal) === null && requested, 'Damaged payload was not rejected.');
+  } finally { window.fetch = originalFetch; }
+  let called = false;
+  const flagged = await compiler.compile(newSource('2d','cpp'),{
+    args:['-DGLAB_TEST=1'],readStarter:()=>{called=true;}
+  });
+  check(!called && flagged.cacheKey !== firstKey && !flagged.stats?.fastTimings?.bundledRecipe,
+    'Extra flags must bypass both the starter and the default settings.');
+  const modified = await compiler.compile(newSource('2d','cpp').replace('GL_TRIANGLES','GL_POINTS'),{
+    readStarter
+  });
+  check(!modified.stats?.cacheHit && modified.cacheKey !== firstKey, 'An edit must use a distinct build.');
+  result.textContent = log.join('\n') + '\nPASS';
+} catch (error) {
+  result.textContent = log.join('\n') + '\nFAIL ' + error.message;
+  throw error;
+} finally {
+  compiler.stop();
+}
+</script>
+</html>

@@ -1,23 +1,44 @@
 import {snake, starter} from './programs.js?v=2';
-import {Compiler, Runner, bindCanvasInput} from './emscripten-adapter.js?v=9';
+import {Compiler, Runner, bindCanvasInput} from './emscripten-adapter.js?v=10';
 import {snapshot, sameSnapshot, validSnapshot, needsBackup, copySource} from './backup.js?v=5';
-import {OutputMirror} from './output-mirror.js?v=10';
+import {OutputMirror} from './output-mirror.js?v=11';
+import {isStarter, newSource, readStarter} from './starters.js?v=1';
+import {rememberVersion, setupVersions} from './versions.js?v=1';
+import {setupEditorTools, setupPlacement, insertCode, sourceColumn, suggestedEdit} from './editor-tools.js?v=1';
+import {setupInspector} from './inspector.js?v=1';
+import {setupCheck} from './setup-check.js?v=1';
 
 const $ = id => document.getElementById(id);
 const compiler = new Compiler();
-const custom = {id:'custom',title:'My program',group:'Your workspace',description:'A blank canvas for your own C or C++ ideas.',page:null,code:starter,exercise:'Write your own C or C++ program, or open an existing source file.',notes:['A single source file is compiled with the included C/C++ standard library and graphics headers.']};
+const setupTest=setupCheck(compiler);
+const custom = {id:'custom',title:'My program',group:'Your workspace',description:'Edit the starter or choose New to begin another program.',page:null,code:starter,exercise:'Write your own C or C++ program, or open an existing source file.',notes:['A single source file is compiled with the included C/C++ standard library and graphics headers.']};
 let current = custom, catalog, focusBeforeLibrary;
 let runner, runToken=0, busy=false, active=false, saveTimer, toastTimer, errorLines=[], lastDiagnostic='';
-let outputWidth=500,outputHeight=500,lastMouse={x:0,y:0},lastCode='',ignoreChange=false;
-let retained=null,replacement=null,outputGeneration=0,compiledArtifact=null;
+let outputWidth=500,outputHeight=500,lastCode='',lastLanguage='',ignoreChange=false;
+let sourceErrors=[], errorIndex=0, editedSinceRun=false, draftChanged=false;
+const sessionDrafts=new Map();
+let retained=null,replacement=null,outputGeneration=0,frameRevision=0,compiledArtifact=null;
 const draftPrefix = 'gllab:draft:v1:';
 const storageKey = id => draftPrefix + id;
 const read = key => {try{return localStorage.getItem(key);}catch{return null;}};
 const write = (key,value) => {try{localStorage.setItem(key,value);return true;}catch{return false;}};
-const sourceSnapshot=()=>snapshot(editor.getValue(),$('language').value);
+let personalStem='my-program';
+const sourceSnapshot=()=>({...snapshot(editor.getValue(),$('language').value),stem:current===custom?personalStem:undefined});
 const originalSnapshot=lab=>snapshot(lab.code,'cpp');
-function readDraft(lab){try{const draft=JSON.parse(read(storageKey(lab.id)));if(validSnapshot(draft))return {...draft,retained:validSnapshot(draft.retained)?draft.retained:null};}catch{}return null;}
-function updateBackupStatus(){const pending=needsBackup(sourceSnapshot(),originalSnapshot(current),retained);$('backupStatus').textContent=pending?'Download or copy your code before closing or reloading. Browser drafts can be lost.':'Download or copy important code. Browser drafts stay on this device and can be lost.';$('backupStatus').dataset.pending=String(pending);}
+function readDraft(lab){
+  if(sessionDrafts.has(lab.id))return sessionDrafts.get(lab.id);
+  try{
+    const draft=JSON.parse(read(storageKey(lab.id)));
+    if(validSnapshot(draft))return {...draft,retained:validSnapshot(draft.retained)?draft.retained:null};
+  }catch{}
+  return null;
+}
+function updateBackupStatus(value=sourceSnapshot()){
+  const pending=needsBackup(value,originalSnapshot(current),retained);
+  if($('backupStatus').dataset.pending===String(pending))return;
+  $('backupStatus').textContent=pending?'Download or copy to keep a backup.':'Drafts stay in this browser.';
+  $('backupStatus').dataset.pending=String(pending);
+}
 async function loadCatalog() {
   if (!catalog) {
     const {labs} = await import('./labs.js?v=5');
@@ -41,14 +62,32 @@ function hasUnbackedWork() {
     return draft && needsBackup(draft, originalSnapshot(lab), draft.retained);
   });
 }
-const mirror=new OutputMirror({state:()=>({generation:outputGeneration,width:outputWidth,height:outputHeight,title:$('windowTitle').textContent,status:$('statusText').textContent,active,busy,hasFrame:$('canvasPlaceholder').hidden,console:(flushLog(),$('consoleOutput').textContent),theme:document.documentElement.dataset.theme==='light'?'light':'dark'}),capture:()=>runner?runner.snapshot():null,input:event=>runner?.handleEvent(event),stop:()=>stop(),blocked:()=>toast('The output tab was blocked. Allow pop-ups for this site and try again.')});
+const mirror=new OutputMirror({state:()=>({generation:outputGeneration,width:outputWidth,height:outputHeight,title:$('windowTitle').textContent,status:$('statusText').textContent,active,busy,hasFrame:$('canvasPlaceholder').hidden,console:(flushLog(),$('consoleOutput').textContent),theme:document.documentElement.dataset.theme==='light'?'light':'dark'}),revision:()=>frameRevision,
+  capture:async()=>{
+    if(!runner)return null;
+    try{return await createImageBitmap($('canvas'));}
+    catch{return runner?.snapshot();}
+  },input:event=>runner?.handleEvent(event),stop:()=>stop(),blocked:()=>toast('The output tab was blocked. Allow pop-ups for this site and try again.')});
 window.addEventListener('gllab:theme',()=>mirror.update());
 const editor = CodeMirror.fromTextArea($('source'), {
   mode:'text/x-c++src',lineNumbers:true,indentUnit:4,tabSize:4,indentWithTabs:false,
   matchBrackets:true,autoCloseBrackets:true,styleActiveLine:true,lineWrapping:false,
-  extraKeys:{'Ctrl-Enter':()=>run(),'Cmd-Enter':()=>run(),'Ctrl-S':()=>downloadSource(),'Cmd-S':()=>downloadSource(),'Ctrl-/':'toggleComment','Cmd-/':'toggleComment','Tab':cm=>cm.replaceSelection('    ')}
+  extraKeys:{'Ctrl-Enter':()=>run(),'Cmd-Enter':()=>run(),'Ctrl-S':()=>downloadSource(),'Cmd-S':()=>downloadSource(),'Ctrl-/':'toggleComment','Cmd-/':'toggleComment',
+    'Tab':cm=>cm.somethingSelected()?cm.indentSelection('add'):cm.execCommand('insertSoftTab'),
+    'Shift-Tab':cm=>cm.indentSelection('subtract')}
 });
 editor.getInputField().setAttribute('aria-label','C or C++ source code');
+const resetEditorTools=setupEditorTools(editor,toast);
+const placement=setupPlacement(editor);
+const inspector=setupInspector(text=>{
+  window.dispatchEvent(new CustomEvent('gllab:view',{detail:{view:'editor'}}));
+  resetEditorTools();
+  placement.open(text);
+});
+setupVersions({
+  getId:()=>current.id,getSource:sourceSnapshot,toast,
+  restore:value=>selectLab(current,{source:value.code,language:value.language,stem:value.stem})
+});
 // Reading preferences: code size and line wrapping persist per browser. Phones wrap by default.
 let fontSize=Math.max(11,Math.min(22,Number(read('gllab:fontSize'))||14));
 const storedWrap=read('gllab:wrap');
@@ -78,16 +117,43 @@ editor.on('renderLine',(cm,line,element)=>{
 });
 editor.refresh();
 editor.on('cursorActivity',()=>{const p=editor.getCursor();$('cursorPosition').textContent=`Ln ${p.line+1}, Col ${p.ch+1}`;});
-editor.on('change',()=>{
+function sourceChanged(){
   if(ignoreChange)return;
-  clearTimeout(saveTimer);$('savedState').textContent='Saving…';
-  $('dirtyDot').hidden=editor.getValue()===current.code;
-  if(lastCode && editor.getValue()!==lastCode && !busy)$('statusText').textContent='Edited · run to update';
+  draftChanged=true;
+  const value=sourceSnapshot();
+  clearTimeout(saveTimer);
+  if($('savedState').textContent!=='Saving…')$('savedState').textContent='Saving…';
+  $('dirtyDot').hidden=value.code===current.code;
+  if(lastCode){
+    editedSinceRun=value.code!==lastCode||value.language!==lastLanguage;
+    if(!busy){
+      if(editedSinceRun)$('statusText').textContent='Edited · run to update';
+      else if(active)$('statusText').textContent='Running';
+      else if($('statusText').textContent==='Edited · run to update')$('statusText').textContent='Ready to run';
+    }
+    if($('canvasPlaceholder').hidden)$('previousOutput').hidden=!editedSinceRun&&active;
+  }
   saveTimer=setTimeout(saveDraft,350);
-  updateBackupStatus();
+  updateBackupStatus(value);
   clearErrors();
-});
-function saveDraft(){clearTimeout(saveTimer);const saved=write(storageKey(current.id),JSON.stringify({...sourceSnapshot(),retained}));$('savedState').textContent=saved?'Draft saved on this device':'Storage unavailable · download or copy your code';$('savedState').dataset.ok=String(saved);updateBackupStatus();}
+}
+editor.on('changes',sourceChanged);
+function setSavedState(saved){
+  $('savedState').textContent=saved?'Draft saved on this device':'Saved in this tab only · download your code';
+  $('savedState').dataset.ok=String(saved);
+}
+function saveDraft(){
+  clearTimeout(saveTimer);
+  // A tab with no edits must never overwrite a newer draft from another tab.
+  if(!draftChanged)return;
+  const draft={...sourceSnapshot(),retained};
+  const saved=write(storageKey(current.id),JSON.stringify(draft));
+  if(saved)sessionDrafts.delete(current.id);
+  else sessionDrafts.set(current.id,draft);
+  draftChanged=false;
+  setSavedState(saved);
+  updateBackupStatus(draft);
+}
 // Build progress follows the compiler's real status messages: load, graphics libraries, compile, start.
 const buildSteps=['load','libs','compile','start'],stepRange=[[4,30],[30,60],[60,92],[92,100]];
 let stepReached=-1,libsUsed=false;
@@ -111,11 +177,25 @@ function reportProgress(message){
   else advanceBuild('load',.3);
 }
 function toast(message){clearTimeout(toastTimer);$('toast').textContent=message;$('toast').hidden=false;toastTimer=setTimeout(()=>$('toast').hidden=true,3000);}
-function filename(lab = current, language = $('language').value) {
-  let stem = 'my-program';
+function cleanStem(value) {
+  if(typeof value!=='string')return '';
+  const stem=value.trim().replace(/\.(?:cpp|cc|cxx|c|h|txt)$/i,'').trim();
+  if(!stem||stem.length>100||/[\\/:*?"<>|\x00-\x1f\u202a-\u202e\u2066-\u2069]|\.$/.test(stem)||
+      /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(stem))return '';
+  return stem;
+}
+function filename(lab = current, language = $('language').value, sourceName = personalStem) {
+  let stem = sourceName;
   if (lab === snake) stem = 'snake';
   else if (lab !== custom) stem = $('sidebar').hidden ? 'program' : `lab-${lab.id.toLowerCase()}`;
   return `${stem}.${language === 'c' ? 'c' : 'cpp'}`;
+}
+function updateFilename(){
+  const name=filename(),split=name.lastIndexOf('.');
+  const stem=document.createElement('span');
+  stem.textContent=name.slice(0,split);
+  $('fileName').replaceChildren(stem,name.slice(split));
+  $('fileName').title=name;
 }
 function renderLibrary(){
   const sidebar = $('sidebar');
@@ -136,7 +216,7 @@ function renderLibrary(){
   if (!catalog) return;
   sidebar.querySelector('.count').textContent = String(catalog.filter(lab => lab.id !== 'custom').length);
   const query=$('labSearch').value.trim().toLowerCase();
-  const visible=catalog.filter(lab=>(lab.id!=='custom'||current.id==='custom'||read(storageKey('custom')))&&`${lab.id} ${lab.title} ${lab.group}`.toLowerCase().includes(query));
+  const visible=catalog.filter(lab=>(lab.id!=='custom'||current.id==='custom'||sessionDrafts.has('custom')||read(storageKey('custom')))&&`${lab.id} ${lab.title} ${lab.group}`.toLowerCase().includes(query));
   for(const group of [...new Set(visible.map(l=>l.group))]){
     const section=document.createElement('div');section.className='lab-group';
     const heading=document.createElement('h3');heading.textContent=group;section.append(heading);
@@ -167,7 +247,7 @@ function setLibraryVisible(visible) {
   }
   sidebar.hidden = !visible;
   updateLessonControls();
-  $('fileName').textContent = filename();
+  updateFilename();
   renderLibrary();
   if (visible) {
     if (!matchMedia('(pointer: coarse)').matches) $('labSearch').focus();
@@ -187,12 +267,24 @@ function setProgramUrl(lab) {
   const hash = lab === snake ? '#snake' : '';
   if (location.hash !== hash) history.replaceState(null, '', location.pathname + location.search + hash);
 }
-function selectLab(lab,{initial=false,source=null,language=null}={}){
+function selectLab(lab,{initial=false,source=null,language=null,fromFile=false,stem}={}){
   if(!initial)saveDraft();
-  stop(false);current=lab;lastCode='';clearErrors();compiledArtifact=null;$('exportBuildBtn').disabled=true;
-  const draft=readDraft(lab);retained=source!==null?snapshot(source,language??'cpp'):draft?.retained??null;
-  ignoreChange=true;editor.setValue(source??draft?.code??lab.code);ignoreChange=false;
+  setupTest.cancel();
+  placement.close();
+  resetEditorTools();
+  for(const id of ['newDialog','versionsDialog','resetDialog','nameDialog'])if($(id).open)$(id).close();
+  stop(false);current=lab;lastCode='';lastLanguage='';editedSinceRun=false;clearErrors();compiledArtifact=null;$('exportBuildBtn').disabled=true;
+  const draft=readDraft(lab);
+  if(lab===custom)personalStem=cleanStem(stem??draft?.stem)||'my-program';
+  $('fileTab').disabled=lab!==custom;
+  $('fileTab').title=lab===custom?'Rename source file':'';
+  retained=fromFile?snapshot(source,language??'cpp'):draft?.retained??null;
+  ignoreChange=true;
+  editor.setValue(source??draft?.code??lab.code);
+  editor.clearHistory();
+  ignoreChange=false;
   $('language').value=language??draft?.language??'cpp';updateLanguage();
+  setupTest.reset();
   $('lessonTitle').textContent=lab.title;$('lessonDescription').textContent=lab.description;
   updateLessonControls();
   const personal=lab.id==='custom';
@@ -207,15 +299,23 @@ function selectLab(lab,{initial=false,source=null,language=null}={}){
   if (!$('sidebar').hidden && matchMedia('(max-width: 760px)').matches) setLibraryVisible(false);
   else renderLibrary();
   $('canvasPlaceholder').hidden=false;$('statusText').textContent='Ready to compile';$('statusLed').className='status-led';
-  $('consoleOutput').classList.remove('error');resetLog(`${lab.title}\n${lab.description}\n\n${compiler.ready?readyHint:loadHint}\n`);
+  $('consoleOutput').classList.remove('error');resetLog((personal?'Ctrl+F  Find code     Ctrl+Space  OpenGL reference':lab.title+'\n'+lab.description)+'\n\n'+(compiler.ready?readyHint:loadHint)+'\n');
   $('canvasSize').textContent='500 × 500';outputWidth=500;outputHeight=500;resetCanvas();
-  if(!initial){setProgramUrl(lab);saveDraft();}updateBackupStatus();mirror.update();editor.scrollTo(0,0);
+  if(!initial){
+    setProgramUrl(lab);
+    window.dispatchEvent(new CustomEvent('gllab:view',{detail:{view:'editor'}}));
+  }
+  draftChanged=source!==null;
+  if(draftChanged)saveDraft();
+  else if(draft)setSavedState(!sessionDrafts.has(lab.id));
+  else{$('savedState').textContent='Ready to edit';$('savedState').dataset.ok='true';}
+  updateBackupStatus();mirror.update();editor.scrollTo(0,0);
 }
-function updateLanguage(){editor.setOption('mode',$('language').value==='c'?'text/x-csrc':'text/x-c++src');$('fileName').textContent=filename();}
+function updateLanguage(){editor.setOption('mode',$('language').value==='c'?'text/x-csrc':'text/x-c++src');updateFilename();}
 // Console output is queued and written once per animation frame, so programs that print
 // thousands of lines never force a full-text DOM rewrite per chunk.
 const logLimit=50000,logQueue=[];let logFrame=0;
-const readyHint='Compiler ready. Press Run or Ctrl+Enter.',loadHint='Press Run to load the C/C++ compiler (about 25 MB plus libraries on first use).';
+const readyHint='Compiler ready. Press Run or Ctrl+Enter.',loadHint='First use downloads about 25 MB plus the libraries your program needs.';
 const stripAnsi=text=>String(text).replace(/\x1b\[[0-9;]*[A-Za-z]/g,'');
 function trimLog(output){let excess=output.textContent.length-logLimit;while(excess>0&&output.firstChild){const node=output.firstChild,length=node.textContent.length;if(node.nodeType===Node.TEXT_NODE&&length>excess){node.deleteData(0,excess);break;}excess-=length;node.remove();}}
 function flushLog(){
@@ -256,7 +356,7 @@ function diagnosticNodes(text){
 }
 function appendDiagnostic(text){if(text)queueLog(diagnosticNodes(text));}
 function jumpToSource(line,column){
-  const target=Math.max(0,Math.min(editor.lineCount()-1,line-1)),ch=Math.max(0,Math.min(editor.getLine(target).length,column-1));
+  const target=Math.max(0,Math.min(editor.lineCount()-1,line-1)),ch=sourceColumn(editor.getLine(target),column);
   window.dispatchEvent(new CustomEvent('gllab:view',{detail:{view:'editor'}}));
   editor.setCursor({line:target,ch});editor.focus();
   requestAnimationFrame(()=>{editor.refresh();editor.scrollIntoView({line:target,ch},80);});
@@ -264,6 +364,9 @@ function jumpToSource(line,column){
 const blockingLoop=/while\s*\(\s*!\s*glfwWindowShouldClose|for\s*\(\s*;\s*;\s*\)/;
 function failureHints(message,source,language,compileError){
   const hints=[];
+  if(!compileError&&/failed to fetch|networkerror|load failed|cannot load .*HTTP|HTTP [45]\d\d/i.test(message)){
+    hints.push('A compiler file could not be downloaded. Keep this tab open, check your connection and press Run again. You can still download your source with Ctrl+S.');
+  }
   if(compileError&&(/'main' must return 'int'/.test(message)||language==='cpp'&&/\bvoid\s+main\s*\(/.test(source)))hints.push('Hint: C++ requires main to return int. Write int main() or int main(int argc, char** argv) instead of void main().');
   if(!compileError&&blockingLoop.test(source)&&/did not start|timed out|not respond/i.test(message))hints.push('Hint: main() may be stuck in a loop such as while (!glfwWindowShouldClose(window)) or for (;;). In the browser, each frame must return control: draw from glutDisplayFunc or glutIdleFunc, or keep the loop body short.');
   return hints;
@@ -272,24 +375,99 @@ function programHints(source){
   const mode=/glutInitDisplayMode\s*\(([^;]*)\)\s*;/.exec(source);
   return /glEnable\s*\(\s*GL_DEPTH_TEST\s*\)/.test(source)&&mode&&!/GLUT_DEPTH/.test(mode[1])?['Hint: glEnable(GL_DEPTH_TEST) needs a depth buffer. Add GLUT_DEPTH to glutInitDisplayMode(...); without it, depth testing may have no effect with desktop GLUT.']:[];
 }
-function clearErrors(){for(const line of errorLines){editor.removeLineClass(line,'background','compile-error-line');editor.removeLineClass(line,'gutter','compile-error-gutter');}errorLines=[];}
+function clearErrors(){
+  for(const line of errorLines){editor.removeLineClass(line,'background','compile-error-line');editor.removeLineClass(line,'gutter','compile-error-gutter');}
+  errorLines=[];sourceErrors=[];errorIndex=0;$('errorBar').hidden=true;
+}
+function showError(index,jump=true){
+  if(!sourceErrors.length)return;
+  errorIndex=(index+sourceErrors.length)%sourceErrors.length;
+  const {line,column,message}=sourceErrors[errorIndex];
+  $('errorLocation').textContent='Line '+line;
+  $('errorMessage').textContent=message;
+  $('errorJump').title=message+' · Go to line '+line+', column '+column;
+  const fix=sourceErrors[errorIndex].fix;
+  $('fixError').hidden=!fix;
+  if(fix)$('fixError').textContent=fix.label;
+  $('errorIndex').textContent=(errorIndex+1)+'/'+sourceErrors.length;
+  for(const id of ['errorIndex','prevError','nextError'])$(id).hidden=sourceErrors.length===1;
+  $('errorBar').hidden=false;
+  if(jump)jumpToSource(line,column);
+}
+function collectFixes(){
+  const errors=sourceErrors;
+  for(const error of errors){
+    const text=editor.getLine(error.line-1);
+    error.fix=suggestedEdit(text,error.column,error.message);
+    if(error.fix||!/#\s*include\s*[<"](?:GL\/|OpenGL\/|GLUT\/|(?:free)?glut\.h)/i.test(lastCode))continue;
+    const name=/^use of undeclared identifier '(gl\w{3,})'$/i.exec(error.message)?.[1];
+    if(!name)continue;
+    const from=sourceColumn(text,error.column),to=from+name.length;
+    if(text.slice(from,to)!==name||!/^\s*\(/.test(text.slice(to)))continue;
+    import('./gl-reference.js?v=1').then(({similarName})=>{
+      if(errors!==sourceErrors)return;
+      const value=similarName(name);
+      if(!value)return;
+      error.fix={from,to,value,label:'Use '+value};
+      if(error===errors[errorIndex])showError(errorIndex,false);
+    }).catch(()=>{});
+  }
+}
+$('errorJump').onclick=()=>showError(errorIndex);
+$('fixError').onclick=()=>{
+  const error=sourceErrors[errorIndex];
+  if(!error||editedSinceRun)return;
+  const line=error.line-1;
+  const fix=error.fix;
+  if(!fix)return;
+  insertCode(editor,fix.value,{line,ch:fix.from},{line,ch:fix.to});
+  toast('Edited line '+error.line+'. Run again to check.');
+};
+$('prevError').onclick=()=>showError(errorIndex-1);
+$('nextError').onclick=()=>showError(errorIndex+1);
+document.addEventListener('keydown',e=>{
+  if(e.key!=='F8'||!sourceErrors.length||document.querySelector('dialog[open]')||e.target===$('canvas'))return;
+  e.preventDefault();
+  const atCurrent=editor.hasFocus()&&editor.getCursor().line===sourceErrors[errorIndex].line-1;
+  showError(e.shiftKey?errorIndex-1:atCurrent?errorIndex+1:errorIndex);
+});
 function markErrors(message){
   const marked=new Set();let count=0,first=-1;
-  for(const match of stripAnsi(message).matchAll(/(?:playground|main|input|visitor)\.(?:cpp|c):(\d+)(?::(\d+))?: (?:fatal )?error:/g)){
+  for(const match of stripAnsi(message).matchAll(/(?:playground|main|input|visitor)\.(?:cpp|c):(\d+)(?::(\d+))?: (?:fatal )?error:\s*([^\n]*)/g)){
     count++;const line=Number(match[1])-1;
     if(!(line>=0&&line<editor.lineCount()))continue;
+    sourceErrors.push({line:line+1,column:Number(match[2]||1),message:match[3].trim()});
     if(first<0)first=line;
     if(marked.has(line))continue;marked.add(line);
     const handle=editor.addLineClass(line,'background','compile-error-line');editor.addLineClass(handle,'gutter','compile-error-gutter');errorLines.push(handle);
   }
-  if(first>=0)editor.scrollIntoView({line:first,ch:0},60);
+  if(first>=0){collectFixes();showError(0,false);editor.scrollIntoView({line:first,ch:0},60);}
   return {count,first};
 }
 function errorSummary({count,first}){if(!count)return 'Compile failed. Check the console';return `${count} error${count===1?'':'s'}${first<0?'':count===1?` · line ${first+1}`:` · first on line ${first+1}`}`;}
-function setBusy(value){busy=value;$('editorPane').setAttribute('aria-busy',String(value));$('runBtn').disabled=value;$('runBtn').querySelector('span').textContent=value?'Compiling…':'Run program';$('stopBtn').disabled=!value&&!active;$('progressTrack').hidden=!value;}
-function handleFailure(error,token){if(token!==runToken)return;const compileError=Boolean(error.diagnostics),raw=error.diagnostics||error.message||String(error),message=compileError?cleanDiagnostics(raw):stripAnsi(raw).trim();$('consoleOutput').classList.add('error');if(message&&message!==lastDiagnostic){lastDiagnostic=message;appendDiagnostic(`\n${message}\n`);}for(const hint of failureHints(message,lastCode,$('language').value,compileError))appendLog(`${hint}\n`);const errors=markErrors(message);$('statusText').textContent=compileError?errorSummary(errors):'Check the console';$('statusLed').className='status-led error';if(stepReached<0)advanceBuild('start');finishBuild('error');active=false;setBusy(false);mirror.update();window.dispatchEvent(new CustomEvent('gllab:view',{detail:{view:'console'}}));}
+function setBusy(value){busy=value;$('checkSetup').disabled=value;$('editorPane').setAttribute('aria-busy',String(value));$('runBtn').disabled=value;$('runBtn').querySelector('span').textContent=value?'Compiling…':'Run program';$('stopBtn').disabled=!value&&!active;$('progressTrack').hidden=!value;}
+function handleFailure(error,token){
+  if(token!==runToken)return;
+  const compileError=Boolean(error.diagnostics),raw=error.diagnostics||error.message||String(error);
+  const message=compileError?cleanDiagnostics(raw):stripAnsi(raw).trim();
+  $('consoleOutput').classList.add('error');
+  if(message&&message!==lastDiagnostic){lastDiagnostic=message;appendDiagnostic(message+'\n');}
+  for(const hint of failureHints(message,lastCode,lastLanguage,compileError))appendLog(hint+'\n');
+  if(editedSinceRun) $('statusText').textContent='Earlier build failed · run to update';
+  else $('statusText').textContent=compileError?errorSummary(markErrors(message)):'Check the console';
+  $('statusLed').className='status-led error';
+  $('previousOutput').hidden=!$('canvasPlaceholder').hidden;
+  if(stepReached<0)advanceBuild('start');
+  finishBuild('error');
+  active=false;setBusy(false);
+  flushLog();$('consoleOutput').scrollTop=0;
+  mirror.update();
+  window.dispatchEvent(new CustomEvent('gllab:view',{detail:{view:'console'}}));
+}
 async function run(){
   if(busy)return;
+  setupTest.cancel();
+  placement.close();
   saveDraft();$('inputPanel').hidden=true;$('consoleOutput').hidden=false;$('inputToggle').setAttribute('aria-expanded','false');const source=editor.getValue();if(!source.trim()){toast('Write some code before running.');return;}
   let args;
   try {
@@ -304,18 +482,41 @@ async function run(){
     return;
   }
   window.dispatchEvent(new CustomEvent('gllab:view',{detail:{view:'output'}}));
-  stop(false);const token=++runToken,language=$('language').value;let hadFrame=false,exitCode=null;clearErrors();lastCode=source;compiledArtifact=null;$('exportBuildBtn').disabled=true;resetLog();$('consoleOutput').classList.remove('error');setBusy(true);$('statusText').textContent='Preparing compiler';resetBuild('busy');advanceBuild('load');
+  stop(false);const token=++runToken,language=$('language').value;let hadFrame=false,exitCode=null;clearErrors();lastCode=source;lastLanguage=language;editedSinceRun=false;
+  $('previousOutput').hidden=!$('canvasPlaceholder').hidden;
+  compiledArtifact=null;$('exportBuildBtn').disabled=true;resetLog();$('consoleOutput').classList.remove('error');setBusy(true);$('statusText').textContent='Preparing compiler';resetBuild('busy');advanceBuild('load');
   try{
-    await compiler.init(message=>{if(token!==runToken)return;$('statusText').textContent=message;appendLog(message+'\n');reportProgress(message);});
+    // Let compile() check the persistent artifact cache before starting a compiler worker.
+    compiler.onProgress=message=>{
+      if(token!==runToken)return;
+      $('statusText').textContent=message;
+      reportProgress(message);
+    };
+    const starterBuild=!args.length&&isStarter(source,language);
+    const result=await compiler.compile(source,{language,args,readStarter:starterBuild?readStarter:undefined});
     if(token!==runToken)return;
-    const result=await compiler.compile(source,{language,args});if(token!==runToken)return;
     compiledArtifact=result.artifact||result.wasm;$('exportBuildBtn').disabled=false;advanceBuild('start',.5);
-    const diagnostics=result.diagnostics?cleanDiagnostics(result.diagnostics):'';appendDiagnostic(diagnostics&&diagnostics+'\n');appendLog(`Compiled successfully in ${(result.elapsedMs/1000).toFixed(2)} s.\n`);for(const hint of programHints(source))appendLog(`${hint}\n`);
+    const diagnostics=result.diagnostics?cleanDiagnostics(result.diagnostics):'';
+    appendDiagnostic(diagnostics&&diagnostics+'\n');
+    const cached=result.stats?.cacheHit;
+    appendLog(cached==='starter'?'Loaded the compiled starter.\n':cached?'Reused a matching build.\n':`Compiled in ${(result.elapsedMs/1000).toFixed(2)} s.\n`);
+    for(const hint of programHints(source))appendLog(`${hint}\n`);
     resetCanvas();const canvas=$('canvas');
     runner=new Runner(canvas,{
       stdout:text=>{if(token===runToken)appendLog(text);},
       onResize:size=>{if(token!==runToken)return;outputWidth=size.width;outputHeight=size.height;$('canvasSize').textContent=`${size.width} × ${size.height}`;$('canvasMount').style.aspectRatio=`${size.width}/${size.height}`;canvas.style.aspectRatio=`${size.width}/${size.height}`;$('canvasMount').style.setProperty('--canvas-ratio',size.width/size.height);mirror.update();},
-      onFrame:stats=>{if(token!==runToken)return;hadFrame=true;$('canvasPlaceholder').hidden=true;if(stats?.active===false)return;$('statusLed').className='status-led running';if(!busy)$('statusText').textContent=editor.getValue()===lastCode?'Running':'Edited · run to update';},
+      onFrame:()=>{
+        if(token!==runToken)return;
+        frameRevision++;
+        if(hadFrame){mirror.frameReady();return;}
+        hadFrame=true;
+        $('canvasPlaceholder').hidden=true;
+        $('previousOutput').hidden=!editedSinceRun;
+        $('snapshotBtn').disabled=false;
+        inspector.ready(source);
+        mirror.frameReady();
+        window.dispatchEvent(new CustomEvent('gllab:frame'));
+      },
       onDiagnostic:message=>{if(token!==runToken)return;const text=`Graphics: ${stripAnsi(message).trim()}`;if(text===lastDiagnostic)return;lastDiagnostic=text;appendLog(`${text}\n`);},
       onError:message=>handleFailure(new Error(message),token),
       onTitle:title=>{if(token!==runToken)return;$('windowTitle').textContent=title;$('windowTitle').title=title;canvas.setAttribute('aria-label',`${title}. Click to focus for keyboard and mouse interaction.`);mirror.update();},
@@ -326,7 +527,9 @@ async function run(){
     attachCanvasEvents(canvas);active=true;$('statusText').textContent='Starting program';setBusy(false);$('stopBtn').disabled=false;
     const started=await runner.run(result.artifact||result.wasm,{stdin:$('stdin').value});if(token!==runToken)return;
     active=Boolean(started.active)&&exitCode===null;finishBuild(active?'running':'done');
-    if(active){$('statusText').textContent='Running';$('statusLed').className='status-led running';appendLog('Program started. Click the canvas for keyboard and mouse controls.\n');}
+    if(active||Number(exitCode??started.exitCode??0)===0)rememberVersion(current.id,'run',{...snapshot(source,language),stem:current===custom?personalStem:undefined});
+    if(cached&&!compiler.ready) schedulePrewarm();
+    if(active){$('statusText').textContent=editedSinceRun?'Edited · run to update':'Running';$('statusLed').className='status-led running';appendLog('Program started. Click the canvas for keyboard and mouse controls.\n');}
     else{
       // A clean exit stays neutral; a nonzero exit reported by onExit is not overwritten.
       if(exitCode===null){const code=Number(started.exitCode??0);$('statusText').textContent=`Finished (${code})`;$('statusLed').className=code?'status-led error':'status-led';appendLog('Program finished.\n');}
@@ -336,32 +539,95 @@ async function run(){
     mirror.update();
   }catch(error){handleFailure(error,token);}finally{if(token===runToken)setBusy(false);}
 }
-function stop(log=true){runToken++;if(busy)compiler.stop();runner?.stop();runner=null;active=false;setBusy(false);resetBuild();$('canvasMenu').hidden=true;$('statusLed').className='status-led';if(log){$('statusText').textContent='Stopped';appendLog('\nStopped. Download or copy important code to keep it.\n');}mirror.update();}
-function resetCanvas(){outputGeneration++;$('windowTitle').textContent='Graphics output';$('windowTitle').removeAttribute('title');const old=$('canvas');const canvas=document.createElement('canvas');canvas.id='canvas';canvas.width=500;canvas.height=500;canvas.tabIndex=0;canvas.setAttribute('aria-label','OpenGL graphics output');old.replaceWith(canvas);outputWidth=500;outputHeight=500;$('canvasSize').textContent='500 × 500';$('canvasMount').style.aspectRatio='1';$('canvasMount').style.setProperty('--canvas-ratio',1);mirror.update();}
-function attachCanvasEvents(canvas){bindCanvasInput(canvas,event=>{lastMouse={x:event.x,y:event.y};runner?.handleEvent(event);},{pointerDown:()=>{$('canvasMenu').hidden=true;},editorShortcuts:true});}
+function stop(log=true){runToken++;if(busy)compiler.stop();runner?.stop();runner=null;active=false;inspector.reset();$('snapshotBtn').disabled=true;setBusy(false);resetBuild();$('canvasMenu').hidden=true;$('statusLed').className='status-led';if(log){$('statusText').textContent='Stopped';appendLog('\nStopped. Download or copy important code to keep it.\n');}mirror.update();}
+function resetCanvas(){
+  inspector.reset();
+  $('previousOutput').hidden=true;
+  $('canvasPlaceholder').hidden=false;
+  $('snapshotBtn').disabled=true;
+  outputGeneration++;$('windowTitle').textContent='Graphics output';$('windowTitle').removeAttribute('title');const old=$('canvas');const canvas=document.createElement('canvas');canvas.id='canvas';canvas.width=500;canvas.height=500;canvas.tabIndex=0;canvas.setAttribute('aria-label','OpenGL graphics output');old.replaceWith(canvas);outputWidth=500;outputHeight=500;$('canvasSize').textContent='500 × 500';$('canvasMount').style.aspectRatio='1';$('canvasMount').style.setProperty('--canvas-ratio',1);mirror.update();}
+function attachCanvasEvents(canvas){bindCanvasInput(canvas,event=>runner?.handleEvent(event),{pointerDown:()=>{$('canvasMenu').hidden=true;},editorShortcuts:true});}
 function showMenu(menu){const popup=$('canvasMenu');popup.replaceChildren();for(const item of menu.items){const button=document.createElement('button');button.textContent=item.label+(item.sub?' >':'');button.setAttribute('role','menuitem');button.addEventListener('click',()=>{if(item.sub){runner?.handleEvent({type:'menuOpen',menu:item.sub,x:menu.x,y:menu.y});}else{runner?.handleEvent({type:'menu',menu:menu.menu,value:item.value});popup.hidden=true;$('canvas').focus();}});popup.append(button);}popup.setAttribute('role','menu');const canvas=$('canvas').getBoundingClientRect(),surround=$('canvasSurround').getBoundingClientRect();popup.style.left=`${Math.max(5,Math.min(surround.width-170,canvas.left-surround.left+menu.x/outputWidth*canvas.width))}px`;popup.style.top=`${Math.max(5,Math.min(surround.height-180,canvas.top-surround.top+menu.y/outputHeight*canvas.height))}px`;popup.hidden=false;popup.querySelector('button')?.focus();}
 function downloadBlob(blob,name){const url=URL.createObjectURL(blob);const link=document.createElement('a');link.href=url;link.download=name;link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
-function markRetained(target){const kept=snapshot(target.value.code,target.value.language);if(target.lab===current){retained=kept;saveDraft();}else{const draft=readDraft(target.lab);if(draft&&sameSnapshot(draft,target.value))write(storageKey(target.lab.id),JSON.stringify({...draft,retained:kept}));}}
+function markRetained(target){const kept=snapshot(target.value.code,target.value.language);if(target.lab===current){retained=kept;draftChanged=true;saveDraft();}else{const draft=readDraft(target.lab);if(draft&&sameSnapshot(draft,target.value))write(storageKey(target.lab.id),JSON.stringify({...draft,retained:kept}));}}
 function backupTarget(){return {lab:current,value:sourceSnapshot()};}
-function downloadTarget(target){const name=filename(target.lab,target.value.language);try{downloadBlob(new Blob([target.value.code],{type:'text/plain;charset=utf-8'}),name);markRetained(target);toast('Source download requested. Keep the downloaded file.');return true;}catch{toast('Download failed. Copy your code to keep it.');return false;}}
+function downloadTarget(target){const name=filename(target.lab,target.value.language,target.value.stem);try{downloadBlob(new Blob([target.value.code],{type:'text/plain;charset=utf-8'}),name);markRetained(target);toast('Source download requested. Keep the downloaded file.');return true;}catch{toast('Download failed. Copy your code to keep it.');return false;}}
 function downloadSource(){saveDraft();downloadTarget(backupTarget());}
 async function copyTarget(target){const copied=await copySource(target.value.code);if(copied){markRetained(target);toast('Code copied. Paste it into a file to keep it.');}else toast('Copy was blocked. Select your code and copy it manually, or download it.');return copied;}
 function copyCode(){return copyTarget(backupTarget());}
 function guardReplacement(target,message){if(!needsBackup(target.value,originalSnapshot(target.lab),target.lab===current?retained:readDraft(target.lab)?.retained))return Promise.resolve(true);$('replaceTitle').textContent='Keep a copy before replacing your code';$('replaceMessage').textContent=message;replacement=target;$('replaceDialog').showModal();return new Promise(resolve=>{replacement.resolve=resolve;});}
 function finishReplacement(confirmed){const pending=replacement;replacement=null;$('replaceDialog').close();pending?.resolve?.(confirmed);}
 $('runBtn').addEventListener('click',run);$('stopBtn').addEventListener('click',()=>stop());
-$('language').addEventListener('change',()=>{updateLanguage();saveDraft();});$('downloadBtn').addEventListener('click',downloadSource);$('copyBtn').addEventListener('click',copyCode);$('popoutBtn').addEventListener('click',()=>mirror.open());
-$('newBtn').addEventListener('click',()=>selectLab(custom));
+$('language').addEventListener('change',()=>{updateLanguage();sourceChanged();saveDraft();});$('downloadBtn').addEventListener('click',downloadSource);$('copyBtn').addEventListener('click',copyCode);$('popoutBtn').addEventListener('click',()=>mirror.open());
+$('fileTab').onclick=()=>{
+  $('nameInput').value=personalStem;
+  $('nameInput').setCustomValidity('');
+  $('fileExtension').textContent=$('language').value==='c'?'.c':'.cpp';
+  $('nameDialog').showModal();
+  $('nameInput').select();
+};
+$('closeName').onclick=()=>$('nameDialog').close();
+$('nameInput').oninput=()=>$('nameInput').setCustomValidity('');
+$('nameForm').onsubmit=event=>{
+  event.preventDefault();
+  const stem=cleanStem($('nameInput').value);
+  if(!stem){
+    $('nameInput').setCustomValidity('Enter a valid file name without path separators or reserved characters.');
+    $('nameInput').reportValidity();
+    return;
+  }
+  personalStem=stem;
+  updateFilename();
+  draftChanged=true;
+  saveDraft();
+  $('nameDialog').close();
+  toast('Downloads will use '+filename());
+};
+async function replaceProgram(source,language,importName){
+  const draft=current===custom?sourceSnapshot():readDraft(custom);
+  const same=draft&&sameSnapshot(draft,snapshot(source,language));
+  if(draft&&!same){
+    const message='This will replace your personal program. Keep a copy before continuing.';
+    if(!await guardReplacement({lab:custom,value:draft},message))return false;
+    rememberVersion(custom.id,'previous',draft);
+  }
+  selectLab(custom,{source,language,fromFile:Boolean(importName),stem:importName||'my-program'});
+  editor.focus();
+  return true;
+}
+$('newBtn').addEventListener('click',()=>{
+  $('newLanguage').value=$('language').value;
+  $('newDialog').showModal();
+});
+$('closeNew').onclick=()=>$('newDialog').close();
+$('newDialog').querySelector('.starter-list').addEventListener('click',async event=>{
+  const button=event.target.closest('[data-start]');
+  if(!button)return;
+  const language=$('newLanguage').value;
+  $('newDialog').close();
+  await replaceProgram(newSource(button.dataset.start,language),language);
+});
 document.querySelector('.skip-link').addEventListener('click',event=>{event.preventDefault();$('main').focus();});
 $('lessonToggle').addEventListener('click',()=>{const open=$('lessonNotes').hidden;$('lessonNotes').hidden=!open;$('lessonToggle').setAttribute('aria-expanded',String(open));editor.refresh();});
 $('clearConsole').addEventListener('click',()=>{resetLog();$('consoleOutput').classList.remove('error');mirror.update();});
 $('consoleOutput').addEventListener('click',e=>{const link=e.target.closest?.('.console-link');if(link)jumpToSource(Number(link.dataset.line),Number(link.dataset.col));});
-$('importBtn').addEventListener('click',()=>$('fileInput').click());$('fileInput').addEventListener('change',async e=>{const file=e.target.files[0];if(!file)return;try{if(file.size>1024*1024){toast('Please open a source file smaller than 1 MB.');return;}const source=await file.text(),language=/\.c$/i.test(file.name)?'c':'cpp';const draft=current===custom?sourceSnapshot():readDraft(custom);if(draft&&!sameSnapshot(draft,snapshot(source,language))&&!await guardReplacement({lab:custom,value:draft},'Opening this file will replace your personal program. Download or copy that program first, or keep it.'))return;selectLab(custom,{source,language});toast(`Opened ${file.name}`);}catch{toast('This file could not be opened. Your current code is still here.');}finally{e.target.value='';}});
-$('resetBtn').addEventListener('click',()=>$('resetDialog').showModal());$('cancelReset').addEventListener('click',()=>$('resetDialog').close());$('confirmReset').addEventListener('click',()=>{editor.setValue(current.code);saveDraft();$('resetDialog').close();toast(current.id==='custom'?'Starter program restored.':'Original example restored.');});
+$('importBtn').addEventListener('click',()=>$('fileInput').click());$('fileInput').addEventListener('change',async e=>{const file=e.target.files[0];if(!file)return;try{if(file.size>1024*1024){toast('Please open a source file smaller than 1 MB.');return;}const source=await file.text(),language=/\.c$/i.test(file.name)?'c':'cpp';if(await replaceProgram(source,language,file.name))toast(`Opened ${file.name}`);}catch{toast('This file could not be opened. Your current code is still here.');}finally{e.target.value='';}});
+$('resetBtn').addEventListener('click',()=>$('resetDialog').showModal());$('cancelReset').addEventListener('click',()=>$('resetDialog').close());$('confirmReset').addEventListener('click',()=>{const value=sourceSnapshot();
+  if(value.code!==current.code)rememberVersion(current.id,'previous',value);
+  const language=current===custom?value.language:'cpp';
+  $('resetDialog').close();
+  selectLab(current,{source:current.code,language});
+  toast(current.id==='custom'?'Starter program restored.':'Original example restored.');});
 $('resetDownloadBtn').addEventListener('click',downloadSource);$('resetCopyBtn').addEventListener('click',copyCode);
 $('replaceDownloadBtn').addEventListener('click',()=>{if(replacement)downloadTarget(replacement);});$('replaceCopyBtn').addEventListener('click',()=>{if(replacement)copyTarget(replacement);});$('cancelReplace').addEventListener('click',()=>finishReplacement(false));$('confirmReplace').addEventListener('click',()=>finishReplacement(true));$('replaceDialog').addEventListener('cancel',e=>{e.preventDefault();finishReplacement(false);});
-for(const id of ['helpBtn','shortcutsBtn'])$(id).addEventListener('click',()=>$('guideDialog').showModal());$('closeGuide').addEventListener('click',()=>$('guideDialog').close());
-for(const id of ['guideDialog','resetDialog','compilerOptionsDialog'])$(id).addEventListener('click',e=>{if(e.target===$(id)){const r=$(id).getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)$(id).close();}});
+$('helpBtn').onclick=()=>{$('guideDialog').showModal();$('guideDialog').scrollTop=0;};
+$('shortcutsBtn').onclick=()=>{
+  $('guideDialog').showModal();
+  $('shortcutTitle').focus();
+  $('shortcutTitle').scrollIntoView({block:'start'});
+};
+$('closeGuide').onclick=()=>$('guideDialog').close();
+for(const id of ['guideDialog','resetDialog','compilerOptionsDialog','newDialog','versionsDialog','referenceDialog','nameDialog'])$(id).addEventListener('click',e=>{if(e.target===$(id)){const r=$(id).getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)$(id).close();}});
 $('fontDown').addEventListener('click',()=>changeFont(-1));$('fontUp').addEventListener('click',()=>changeFont(1));function changeFont(delta){fontSize=Math.max(11,Math.min(22,fontSize+delta));editor.getWrapperElement().style.fontSize=`${fontSize}px`;write('gllab:fontSize',String(fontSize));editor.refresh();toast(`Code size ${fontSize} px`);}
 $('wrapBtn').addEventListener('click',()=>{const on=!preferredWrap;setWrap(on);write('gllab:wrap',String(on));editor.refresh();toast(on?($('editorHost').clientWidth<360?'Wrap enabled for wider panes. Narrow panes scroll sideways.':'Long lines wrap.'):'Long lines scroll sideways.');});
 $('fullscreenBtn').addEventListener('click',async()=>{try{if(document.fullscreenElement)await document.exitFullscreen();else await $('canvasSurround').requestFullscreen();}catch{toast('Fullscreen is unavailable in this browser.');}});
@@ -374,7 +640,7 @@ document.addEventListener('keydown',e=>{
     if(dialog){if(dialog.id!=='compilerOptionsDialog')return;dialog.close();}
     if(!busy)run();return;
   }
-  if(shortcut&&e.key.toLowerCase()==='s'){if(e.defaultPrevented)return;e.preventDefault();downloadSource();return;}
+  if(shortcut&&(e.key.toLowerCase()==='s'||e.code==='KeyS')){if(e.defaultPrevented)return;e.preventDefault();if(replacement)downloadTarget(replacement);else downloadSource();return;}
   if(e.key==='Escape'){if(!$('canvasMenu').hidden){$('canvasMenu').hidden=true;$('canvas').focus();}if($('sidebar').contains(e.target))setLibraryVisible(false);}
 });
 $('canvasMenu').addEventListener('keydown',e=>{
@@ -402,7 +668,7 @@ loadCatalogForSavedDrafts();
 window.addEventListener('storage', loadCatalogForSavedDrafts);
 
 document.addEventListener('keydown', event => {
-  if (event.code !== 'Digit7' || !event.ctrlKey || !event.shiftKey || event.altKey || event.metaKey) return;
+  if (document.querySelector('dialog[open]') || event.code !== 'Digit7' || !event.ctrlKey || !event.shiftKey || event.altKey || event.metaKey) return;
   event.preventDefault();
   event.stopPropagation();
   if (!event.repeat) setLibraryVisible($('sidebar').hidden);
@@ -442,7 +708,7 @@ document.addEventListener('touchmove', event => {
   );
 }, {passive: true});
 document.addEventListener('touchend', event => {
-  if (librarySwipe?.matched && performance.now() - librarySwipe.started <= 1500) {
+  if (!document.querySelector('dialog[open]') && librarySwipe?.matched && performance.now() - librarySwipe.started <= 1500) {
     librarySwipe = null;
     setLibraryVisible($('sidebar').hidden);
     return;
@@ -469,7 +735,10 @@ $('compilerFlags').addEventListener('input',()=>{$('compilerFlags').setCustomVal
 // Status and console stay unchanged until the visitor runs something.
 function prewarmCompiler(){
   const connection=navigator.connection;
-  if(compiler.ready||busy||lastCode||connection?.saveData||/(^|-)2g$/.test(connection?.effectiveType||''))return;
+  if(setupTest.active)return;
+  if(compiler.ready||compiler.initializing||busy||connection?.saveData||/(^|-)2g$/.test(connection?.effectiveType||''))return;
+  if(lastCode&&$('buildSteps').dataset.phase==='idle')return;
+  compiler.onProgress=()=>{};
   let task;
   try{task=compiler.prewarm?compiler.prewarm():compiler.init(()=>{});}catch{return;}
   Promise.resolve(task).then(()=>{

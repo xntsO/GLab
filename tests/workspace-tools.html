@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>GL Lab editor workflow regression checks</title>
+<pre id="result">Running…</pre>
+<script type="module">
+import {sourceColumn, suggestedEdit} from '../dist/editor-tools.js';
+import {orthoBounds} from '../dist/inspector.js';
+import {newSource} from '../dist/starters.js';
+import {similarName} from '../dist/gl-reference.js';
+
+const result = document.getElementById('result');
+let count = 0;
+function check(ok, detail) {
+  if (!ok) throw Error(detail);
+  count++;
+}
+const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+const frame = document.createElement('iframe');
+frame.title = 'Editor under test';
+frame.width = '1200';
+frame.height = '720';
+const view = () => new Promise(resolve => {
+  frame.addEventListener('load', () => resolve(frame.contentDocument), {once:true});
+  frame.src = '../dist/';
+  if (!frame.isConnected) document.body.append(frame);
+});
+
+try {
+  // This test creates a personal draft. Never overwrite existing user work.
+  check(!Object.keys(localStorage).some(k => /^gllab:(draft|version):/.test(k)),
+    'Use a new localhost port or a fresh test profile to keep your drafts untouched.');
+  const before = '/* سلام */ glEnd()';
+  const col = new TextEncoder().encode(before).length + 1;
+  check(sourceColumn(before, col) === before.length, 'UTF-8 diagnostic location');
+  check(suggestedEdit(before, col, "expected ';' after expression")?.from === before.length, 'Semicolon edit location');
+  check(!suggestedEdit('glEnd();', 8, "expected ';' after expression"), 'No duplicate semicolon');
+  check(similarName('glVerte2f') === 'glVertex2f', 'Unique OpenGL spelling');
+  check(!similarName('glVertex2f') && !similarName('glVertex2'), 'No ambiguous or exact spelling changes');
+  check(orthoBounds(newSource('2d','c'))?.right === 500, 'Fixed 2D extent');
+  check(!orthoBounds(newSource('3d','cpp')), 'No inferred 3D vertex');
+  check(!orthoBounds('/* gluOrtho2D(1,2,3,4); */ gluOrtho2D(0,w,0,h);'), 'Ignore comments and dynamic projection');
+  check(!orthoBounds('glViewport(0,0,50,50); glOrtho(-1,1,-1,1,0,2);'), 'Do not assume a full viewport');
+  let doc = await view();
+  const el = id => doc.getElementById(id);
+  const cm = () => doc.querySelector('.CodeMirror').CodeMirror;
+  const source = 'int main(){\n    int n = 42;\n    return n;\n}\n';
+  cm().setValue(source);
+  el('findBtn').click();
+  el('findText').value = 'int';
+  el('findText').dispatchEvent(new Event('input'));
+  check(el('findCount').textContent === '1/2', 'Find matches');
+  el('replaceToggle').click();
+  el('replaceText').value = 'long';
+  el('replaceAll').click();
+  check(cm().getValue() === source.replaceAll('int','long'), 'Replace all');
+  el('findClose').click();
+  cm().undo();
+  check(cm().getValue() === source, 'Replace all is a single undo');
+  el('fileTab').click();
+  el('nameInput').value = 'Quiz_1.cpp';
+  el('nameForm').requestSubmit();
+  check(el('fileName').textContent === 'Quiz_1.cpp', 'Source download name');
+  el('versionsBtn').click();
+  el('saveVersion').click();
+  el('closeVersions').click();
+  await tick();
+  el('newBtn').click();
+  el('newLanguage').value = 'c';
+  doc.querySelector('[data-start="blank"]').click();
+  check(el('replaceDialog').open, 'Guard unbacked source');
+  el('cancelReplace').click();
+  await tick();
+  check(cm().getValue() === source, 'Cancel preserves source');
+  el('newBtn').click();
+  el('newLanguage').value = 'c';
+  doc.querySelector('[data-start="blank"]').click();
+  el('confirmReplace').click();
+  await tick();
+  cm().undo();
+  check(cm().getValue() === '' && el('language').value === 'c', 'Empty C file with separate undo history');
+  doc = await view();
+  check(cm().getValue() === '', 'Empty draft survives reload');
+  el('versionsBtn').click();
+  doc.querySelector('[data-slot="manual"]').click();
+  check(el('versionPreview').textContent === source, 'Manual checkpoint survives reload');
+  el('restoreVersion').click();
+  check(cm().getValue() === source && el('fileName').textContent === 'Quiz_1.cpp', 'Restore source, language and name');
+  el('resetBtn').click();
+  el('confirmReset').click();
+  await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  check(cm().getValue() === newSource('2d','cpp'), 'Reset to original source');
+  el('versionsBtn').click();
+  doc.querySelector('[data-slot="previous"]').click();
+  el('restoreVersion').click();
+  check(cm().getValue() === source, 'Recover after reset');
+  frame.remove();
+  for (const key of Object.keys(localStorage)) {
+    if (/^gllab:(draft:v1:custom$|version:v1:custom:)/.test(key)) localStorage.removeItem(key);
+  }
+  result.textContent = 'PASS ' + count;
+} catch (error) {
+  result.textContent = 'FAIL ' + error.message;
+  throw error;
+}
+</script>
+</html>

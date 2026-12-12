@@ -8,11 +8,32 @@ GLab uses Emscripten through Emception to compile C11 and C++17 to WebAssembly. 
 
 ## Features
 
-- Code editor with browser-local drafts, import/export, line wrapping, and compiler diagnostics.
+- C11 and C++17 starters for 2D drawings, 3D scenes, animation, console programs and blank files.
+- Find and replace, jump to line, clickable compiler diagnostics and reviewable fixes for common mistakes.
+- A searchable OpenGL reference with editable examples, plus a canvas inspector for colors and coordinates.
+- Browser-local drafts, checkpoints, recovery of a working version, import and source downloads.
 - Desktop and mobile layouts, resizable and collapsible panels, and dark/light themes.
 - GLUT/GLFW graphics, supported GLU helpers, keyboard and mouse input, PNG capture, and a separate output window.
 - Standard input supplied before each run, console output, build arguments, and JS/Wasm export.
 - English and Arabic getting-started guides.
+
+## Working on a lab
+
+Choose **Build options → Check setup** while connected. This compiles a fresh program in the selected language with default flags and verifies the triangle and background pixels in a separate runtime. The test warms the compiler without replacing your source or drawing. Unmodified starters can also run from bundled builds before the full compiler is available.
+
+Choose **New** to select a starter. Click the filename to name your download. **Versions** keeps one manual checkpoint, the last successful run and the program from before a replacement for each workspace. The editor saves drafts separately. These copies belong to this browser and site. Storage limits can restrict them to the current tab. Download a source file before changing devices, clearing browser data or closing a private window.
+
+| In the editor | Action |
+| --- | --- |
+| Ctrl+Enter | Compile and run |
+| Ctrl+S | Download the current source file |
+| Ctrl+Space | Look up a function by name or purpose, starting with the word under the cursor |
+| Ctrl+F, Ctrl+H | Find or replace text |
+| Ctrl+G | Go to a line |
+| F8, Shift+F8 | Jump to the next or previous error |
+| Ctrl+/ | Toggle a line comment |
+
+After running a drawing, choose **Inspect**. Click or tap to pin a point. The arrow keys move by one pixel and Shift moves by ten. Inspect can map points to a single literal, full-window orthographic projection. It does not reverse object transforms. Other views show pixels measured from the bottom left. Choose an insertion, check its destination in the editor and confirm it. The inspection grid stays out of downloaded PNGs.
 
 ## C++ and game classes
 
@@ -41,6 +62,10 @@ Open <http://127.0.0.1:8000>. No Node package installation or build step is requ
 | Path | Purpose |
 | --- | --- |
 | `dist/index.html`, `style.css`, `app.js`, `workspace-ui.js` | Workspace UI, editor, drafts, and controls |
+| `dist/editor-tools.js`, `gl-reference.js`, `starters.js` | Source navigation, fixes, OpenGL examples and starter programs |
+| `dist/inspector.js`, `versions.js` | Graphics inspection and source recovery |
+| `dist/prebuilt/`, `tools/build-starters.cjs` | Verified starter builds and the script that regenerates them |
+| `dist/setup-check.js` | On-demand compiler and WebGL check |
 | `dist/emscripten-compiler.js` | Browser compiler integration |
 | `dist/emscripten-adapter.js` | Compiler/runner interface used by the editor |
 | `dist/emscripten/toolchain/` | Compiler worker, compressed SDK, and native compatibility helpers |
@@ -60,6 +85,25 @@ http://127.0.0.1:8000/emscripten/tests/merged-integration.html?autorun
 ```
 
 The suite checks compilation, C++ OOP/RTTI/templates/ownership/exceptions, standard-library behavior, graphics pixels, GLUT class callbacks and object lifetime, input, error recovery, and the output mirror. `cpp-oop-cases.js` also exports `runCppOopDiagnostics(compiler)` for five expected compile failures in class code; run it with an initialized editor `Compiler`. The suite does not replace testing the actual editor. For UI changes, also exercise desktop and phone layouts, Run/Stop, draft preservation, build options, and the pop-out window. Report the browser used and the checks actually run.
+
+For the additional regression pages, serve the **repository root** on a fresh localhost port for each test. For example, run `python -m http.server 8010 --bind 127.0.0.1` from the repository root and open `http://127.0.0.1:8010/tests/workspace-tools.html`. Use separate test profiles or ports to keep existing drafts and compiler caches out of these tests.
+
+| Test page under `tests/` | Coverage |
+| --- | --- |
+| `workspace-tools.html` | Search, diagnostics, starter programs, naming, undo and recovery |
+| `workspace-navigation.html` | Navigation and draft isolation |
+| `workspace-run.html` | Setup check, live pixel sampling, confirmed edits, error recovery and Stop |
+| `compiler-performance-regression.html` | Initialization retry, archive unpacking, editor builds, header caching, diagnostics, eviction and recovery after Stop |
+| `upgrade-while-open.html` | Building with a previous database version held open and resuming persistent writes |
+| `starter-builds.html` | Byte-for-byte comparison of the eight shipped starters to fresh compiler output, including fallback on mismatch |
+
+### Regenerate the optional starter builds
+
+The editor can run a bundled build for an unchanged starter with default options. Its key covers the source, language, build arguments and compiler cache version. If the source or options change, the editor looks for that exact build or compiles it locally. Unavailable or damaged starter files fall back to the regular compiler.
+
+For a first custom graphics build, the compiler can reuse tool arguments recorded in `dist/emscripten/toolchain/graphics-recipes.json`. Reuse requires the same language, headers, libraries, SDK and flags. The compiler still compiles and links your own source. The regeneration script below also rebuilds these settings with the bundled configurations disabled.
+
+To regenerate the bundles after changing a starter or toolchain, serve `dist` as in **Run locally**. With Node, Playwright and Chrome installed, run `node tools/build-starters.cjs http://127.0.0.1:8000/` from the repository root. The script opens a fresh browser context, runs the actual compiler and writes a manifest and compressed outputs into `dist/prebuilt/`. Review the manifest, remove superseded bundles and run the starter regression page before publishing. Bump the cache version for any incompatible SDK or runtime change.
 
 ## Limitations
 

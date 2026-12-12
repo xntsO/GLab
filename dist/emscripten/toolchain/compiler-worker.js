@@ -1,9 +1,9 @@
 /* Adapter around the unmodified upstream distribution. All emcc work runs here. */
 importScripts(
   './emception.worker.bundle.worker.js',
-  './native-js-compiler.js',
-  './pch-cache.js',
-  './fast-pipeline.js'
+  './native-js-compiler.js?v=10',
+  './pch-cache.js?v=10',
+  './fast-pipeline.js?v=10'
 );
 
 (function () {
@@ -23,9 +23,10 @@ importScripts(
   let initTimings = {};
   let activeCompileContext = null;
 
-  // --- 1. WebAssembly.Module compilation cache (deduplicates python.wasm x2) ---
+  // --- 1. Bounded WebAssembly.Module compilation cache (deduplicates python.wasm x2) ---
   const origWasmInstantiate = WebAssembly.instantiate.bind(WebAssembly);
   const wasmModulePromiseCache = new Map();
+  const MAX_WASM_MODULE_CACHE = 8;
 
   function fingerprintWasm(bytes) {
     const len = bytes.byteLength;
@@ -47,9 +48,21 @@ importScripts(
       if (bytes.byteLength >= 65536) {
         const key = fingerprintWasm(bytes);
         let modPromise = wasmModulePromiseCache.get(key);
-        if (!modPromise) {
-          modPromise = WebAssembly.compile(bytes);
+        if (modPromise) {
+          wasmModulePromiseCache.delete(key);
           wasmModulePromiseCache.set(key, modPromise);
+        } else {
+          const createdPromise = WebAssembly.compile(bytes).catch(err => {
+            if (wasmModulePromiseCache.get(key) === createdPromise) {
+              wasmModulePromiseCache.delete(key);
+            }
+            throw err;
+          });
+          modPromise = createdPromise;
+          wasmModulePromiseCache.set(key, modPromise);
+          while (wasmModulePromiseCache.size > MAX_WASM_MODULE_CACHE) {
+            wasmModulePromiseCache.delete(wasmModulePromiseCache.keys().next().value);
+          }
         }
         const mod = await modPromise;
         const instance = await origWasmInstantiate(mod, importObject);
@@ -108,14 +121,130 @@ importScripts(
     get response() { return this.archiveBytes ?? super.response; }
   };
 
-  // --- 3. OPFS cache for decompressed root.pack + debounced IDBFS push() ---
+  // --- 3. Native JS root.pack unpacker + OPFS cache + debounced IDBFS push() ---
   const ROOT_PACK_OPFS_NAME = 'gllab-root-pack-39c2281aaa4a773df15a4532deb9d010.bin';
   const ROOT_PACK_OPFS_META = ROOT_PACK_OPFS_NAME + '.meta';
+  const packTextDecoder = new TextDecoder('utf-8');
+  const packTextEncoder = new TextEncoder();
   let opfsRootPackChecked = false;
   let opfsRootPackHandle = null;
   let rootPackUrl = null;
   let rootPackMd5 = null;
-  let pendingOpfsPackSave = false;
+  let pendingOpfsPackBytes = null;
+
+  /**
+   * Unpack an Emception wasm-package binary directly into MEMFS in native JS
+   * with zero-copy Uint8Array subarrays, avoiding wasm-package Wasm syscalls
+   * and ~340 MB of temporary filesystem heap growth.
+   */
+  function unpackPackBytesDirect(FS, packBytes) {
+    const len = packBytes.byteLength;
+    let pos = 0;
+
+    function readUleb() {
+      let res = 0;
+      let shift = 0;
+      for (;;) {
+        if (pos >= len) throw new Error('Truncated pack archive');
+        const b = packBytes[pos++];
+        res += (b & 0x7f) * (2 ** shift);
+        if ((b & 0x80) === 0) return res;
+        shift += 7;
+        if (shift > 53) throw new Error('ULEB128 overflow in pack archive');
+      }
+    }
+
+    const rootNode = FS.lookupPath('/').node;
+    const dirCache = new Map();
+    dirCache.set('/', rootNode);
+
+    function ensureDir(dirPath, mode = 0o40755, timestampMs = 0) {
+      const cached = dirCache.get(dirPath);
+      if (cached) return cached;
+      const parts = dirPath.split('/');
+      let curPath = '';
+      let curNode = rootNode;
+      for (let i = 1; i < parts.length; i++) {
+        const seg = parts[i];
+        if (!seg) continue;
+        curPath += '/' + seg;
+        let nextNode = dirCache.get(curPath);
+        if (!nextNode) {
+          nextNode = curNode.contents && curNode.contents[seg];
+          if (!nextNode) {
+            nextNode = curNode.node_ops.mknod(curNode, seg, mode, 0);
+            if (timestampMs > 0) nextNode.timestamp = timestampMs;
+          }
+          dirCache.set(curPath, nextNode);
+        }
+        curNode = nextNode;
+      }
+      return curNode;
+    }
+
+    while (pos < len) {
+      const nameLen = readUleb();
+      if (pos + nameLen > len) throw new Error('Truncated entry name in pack archive');
+      const rawName = packTextDecoder.decode(packBytes.subarray(pos, pos + nameLen));
+      pos += nameLen;
+
+      const mode = readUleb();
+      readUleb(); // atime (seconds)
+      const mtime = readUleb();
+      const size = readUleb();
+      if (pos + size > len) throw new Error('Truncated entry data in pack archive');
+      const dataStart = pos;
+      pos += size;
+
+      // Normalize path (strip leading/trailing slashes)
+      let start = 0;
+      let end = rawName.length;
+      while (start < end && rawName.charCodeAt(start) === 47) start++;
+      while (end > start && rawName.charCodeAt(end - 1) === 47) end--;
+      if (start === end) continue;
+      const cleanRel = rawName.slice(start, end);
+      const absPath = '/' + cleanRel;
+      const type = mode & 0o170000;
+      const timestampMs = mtime * 1000;
+
+      if (type === 0o040000) {
+        const dirMode = (mode & 0o1777) | 0o040000;
+        const node = ensureDir(absPath, dirMode, timestampMs);
+        node.mode = dirMode;
+        if (timestampMs > 0) node.timestamp = timestampMs;
+      } else if (type === 0o100000) {
+        const slash = absPath.lastIndexOf('/');
+        const parentPath = slash > 0 ? absPath.slice(0, slash) : '/';
+        const baseName = absPath.slice(slash + 1);
+        const parentNode = ensureDir(parentPath);
+        if (parentNode.contents && parentNode.contents[baseName]) {
+          FS.unlink(absPath);
+        }
+        const fileMode = (mode & 0o7777) | 0o100000;
+        const fileNode = parentNode.node_ops.mknod(parentNode, baseName, fileMode, 0);
+        fileNode.contents = packBytes.subarray(dataStart, dataStart + size);
+        fileNode.usedBytes = size;
+        if (timestampMs > 0) fileNode.timestamp = timestampMs;
+      } else if (type === 0o120000) {
+        const slash = absPath.lastIndexOf('/');
+        const parentPath = slash > 0 ? absPath.slice(0, slash) : '/';
+        const baseName = absPath.slice(slash + 1);
+        const parentNode = ensureDir(parentPath);
+        if (parentNode.contents && parentNode.contents[baseName]) {
+          FS.unlink(absPath);
+        }
+        const target = packTextDecoder.decode(packBytes.subarray(dataStart, dataStart + size));
+        const linkNode = FS.symlink(target, absPath);
+        if (linkNode && timestampMs > 0) linkNode.timestamp = timestampMs;
+      } else {
+        throw new Error('Unsupported pack entry type: 0o' + type.toString(8));
+      }
+    }
+
+    if (pos !== len || !FS.analyzePath('/wasm/llvm-box.wasm').exists) {
+      throw new Error('Pack archive incomplete after direct unpack');
+    }
+  }
 
   async function tryOpenOpfsRootPack() {
     if (opfsRootPackChecked) return opfsRootPackHandle;
@@ -136,16 +265,40 @@ importScripts(
     return null;
   }
 
+  async function deleteOpfsRootPack() {
+    opfsRootPackHandle = null;
+    try {
+      if (!self.navigator?.storage?.getDirectory) return;
+      const root = await self.navigator.storage.getDirectory();
+      try { await root.removeEntry(ROOT_PACK_OPFS_META); } catch {}
+      try { await root.removeEntry(ROOT_PACK_OPFS_NAME); } catch {}
+    } catch {}
+  }
+
+  let activeWorkerOps = 0;
+
+  async function yieldToWorkerMessages() {
+    do {
+      await new Promise(resolve => setTimeout(resolve, activeWorkerOps > 0 ? 50 : 0));
+    } while (activeWorkerOps > 0);
+  }
+
   async function saveOpfsRootPack(bytes) {
     try {
       if (!self.navigator?.storage?.getDirectory) return;
+      await yieldToWorkerMessages();
       const root = await self.navigator.storage.getDirectory();
       const finalHandle = await root.getFileHandle(ROOT_PACK_OPFS_NAME, { create: true });
       if (typeof finalHandle.createSyncAccessHandle === 'function') {
         const access = await finalHandle.createSyncAccessHandle();
         try {
           access.truncate(0);
-          access.write(bytes, { at: 0 });
+          const CHUNK_SIZE = 8 * 1024 * 1024;
+          for (let offset = 0; offset < bytes.byteLength; offset += CHUNK_SIZE) {
+            if (offset > 0) await yieldToWorkerMessages();
+            const end = Math.min(offset + CHUNK_SIZE, bytes.byteLength);
+            access.write(bytes.subarray(offset, end), { at: offset });
+          }
           access.flush();
         } finally {
           access.close();
@@ -153,7 +306,7 @@ importScripts(
         const metaHandle = await root.getFileHandle(ROOT_PACK_OPFS_META, { create: true });
         const metaAccess = await metaHandle.createSyncAccessHandle();
         try {
-          const metaBytes = new TextEncoder().encode(String(bytes.byteLength));
+          const metaBytes = packTextEncoder.encode(String(bytes.byteLength));
           metaAccess.truncate(0);
           metaAccess.write(metaBytes, { at: 0 });
           metaAccess.flush();
@@ -179,8 +332,14 @@ importScripts(
   function patchFileSystem(fs) {
     const origWriteFile = fs.writeFile.bind(fs);
     const origPush = fs.push.bind(fs);
+    const origPull = fs.pull.bind(fs);
     const origCachedLazyFile = fs.cachedLazyFile.bind(fs);
     const origUnpack = fs.unpack.bind(fs);
+
+    // Degrade cleanly to in-memory /cache if IndexedDB is blocked (e.g. private browsing).
+    fs.pull = function () {
+      return origPull().catch(() => {});
+    };
 
     fs.writeFile = function (path, data, opts) {
       if (typeof path === 'string' && path.startsWith('/cache/')) {
@@ -226,7 +385,7 @@ importScripts(
       return origCachedLazyFile(path, size, md5, url);
     };
 
-    // Accelerate root.pack.br unpack using OPFS decompressed cache on warm reloads!
+    // Accelerate root.pack.br unpack using OPFS cache + native JS zero-copy unpacker!
     fs.unpack = async function (...paths) {
       const flat = paths.flat();
       if (flat.length === 1 && flat[0] === '/root.pack.br') {
@@ -251,21 +410,33 @@ importScripts(
             }
             initTimings.opfsReadMs = +(performance.now() - tRead0).toFixed(1);
             const tPack0 = performance.now();
-            fs.FS.writeFile('/tmp/archive.pack', packBytes);
+            try {
+              unpackPackBytesDirect(fs.FS, packBytes);
+              initTimings.unpackMode = 'direct-js';
+            } catch {
+              // Fallback to wasm-package unpack if archive format ever differs
+              fs.FS.writeFile('/tmp/archive.pack', packBytes);
+              const res = await fs.exec(['wasm-package', 'unpack', '/tmp/archive.pack'], { cwd: '/' });
+              try { if (fs.exists('/tmp/archive.pack')) fs.unlink('/tmp/archive.pack'); } catch {}
+              if (res.returncode !== 0 || !fs.exists('/wasm/llvm-box.wasm')) {
+                throw new Error('OPFS wasm-package fallback failed');
+              }
+              initTimings.unpackMode = 'wasm-package';
+            }
             packBytes = null;
-            const res = await fs.exec(['wasm-package', 'unpack', '/tmp/archive.pack'], { cwd: '/' });
-            try { if (fs.exists('/tmp/archive.pack')) fs.unlink('/tmp/archive.pack'); } catch {}
             initTimings.wasmPackageUnpackMs = +(performance.now() - tPack0).toFixed(1);
             initTimings.rootPackSource = 'opfs';
-            if (res.returncode === 0 && fs.exists('/wasm/llvm-box.wasm')) {
+            initTimings.totalUnpackMs = +(performance.now() - tUnpackStart).toFixed(1);
+            if (fs.exists('/wasm/llvm-box.wasm')) {
               // Remove any stale compressed copy from IDBFS /cache in background
               if (rootPackMd5 && fs.exists('/cache/' + rootPackMd5)) {
                 try { fs.unlink('/cache/' + rootPackMd5); cacheDirty = true; fs.push(); } catch {}
               }
-              return [res];
+              return [{ returncode: 0, stdout: '', stderr: '' }];
             }
           } catch {
             try { if (fs.exists('/tmp/archive.pack')) fs.unlink('/tmp/archive.pack'); } catch {}
+            await deleteOpfsRootPack();
           }
         }
 
@@ -285,22 +456,35 @@ importScripts(
         const brotli = await fs._brotli;
         fs.FS.writeFile('/tmp/archive.pack.br', rawCompressed);
         rawCompressed = null;
-        await brotli.exec(['brotli', '--decompress', '/tmp/archive.pack.br'], { cwd: '/tmp/' });
-        fs.unlink('/tmp/archive.pack.br');
+        const brRes = await brotli.exec(['brotli', '--decompress', '/tmp/archive.pack.br'], { cwd: '/tmp/' });
+        try { if (fs.exists('/tmp/archive.pack.br')) fs.unlink('/tmp/archive.pack.br'); } catch {}
+        if (brRes.returncode !== 0 || !fs.exists('/tmp/archive.pack')) {
+          throw new Error(`Cannot decompress root.pack.br: ${brRes.stderr || 'exit ' + brRes.returncode}`);
+        }
         initTimings.brotliDecompressMs = +(performance.now() - tBr0).toFixed(1);
 
         const tPack0 = performance.now();
-        const unpackRes = await fs.exec(['wasm-package', 'unpack', '/tmp/archive.pack'], { cwd: '/' });
+        let unpackRes = { returncode: 0, stdout: '', stderr: '' };
+        const packBytes = fs.FS.readFile('/tmp/archive.pack', { encoding: 'binary' });
+        try {
+          unpackPackBytesDirect(fs.FS, packBytes);
+          initTimings.unpackMode = 'direct-js';
+          try { if (fs.exists('/tmp/archive.pack')) fs.unlink('/tmp/archive.pack'); } catch {}
+          // Retain packBytes reference (zero extra 120 MB copy!) until post-init OPFS save
+          if (self.navigator?.storage?.getDirectory) {
+            pendingOpfsPackBytes = packBytes;
+          }
+        } catch {
+          unpackRes = await fs.exec(['wasm-package', 'unpack', '/tmp/archive.pack'], { cwd: '/' });
+          initTimings.unpackMode = 'wasm-package';
+          if (self.navigator?.storage?.getDirectory && fs.exists('/tmp/archive.pack')) {
+            pendingOpfsPackBytes = fs.FS.readFile('/tmp/archive.pack', { encoding: 'binary' });
+          }
+          try { if (fs.exists('/tmp/archive.pack')) fs.unlink('/tmp/archive.pack'); } catch {}
+        }
         initTimings.wasmPackageUnpackMs = +(performance.now() - tPack0).toFixed(1);
         initTimings.rootPackSource = 'brotli';
         initTimings.totalUnpackMs = +(performance.now() - tUnpackStart).toFixed(1);
-
-        // Defer OPFS save until AFTER initialize() finishes so cold tInitMs pays zero I/O cost!
-        if (self.navigator?.storage?.getDirectory && fs.exists('/tmp/archive.pack')) {
-          pendingOpfsPackSave = true;
-        } else {
-          try { if (fs.exists('/tmp/archive.pack')) fs.unlink('/tmp/archive.pack'); } catch {}
-        }
         return [unpackRes];
       }
       return origUnpack(...paths);
@@ -408,6 +592,7 @@ importScripts(
           cwd: opts.cwd || '/working'
         });
         if (pchInfo) {
+          if (!pchInfo.hit) ctx.builtPchKey = pchInfo.key;
           fs.writeFile(ctx.inputPath, preamble.strippedSource);
           const pchArgv = [argv[0], '-include-pch', pchInfo.pchPath, ...argv.slice(1)];
           const res = origRunProcessImpl(pchArgv, opts);
@@ -415,7 +600,8 @@ importScripts(
             return res;
           }
           if (isPchFallbackError(res.stderr)) {
-            PchCache.invalidateEntry(fs, pchInfo.key);
+            PchCache.invalidateEntry(fs, pchInfo.key, ctx.envFingerprint);
+            ctx.builtPchKey = null;
             fs.writeFile(ctx.inputPath, ctx.source);
             return origRunProcessImpl(argv, opts);
           }
@@ -443,34 +629,90 @@ importScripts(
   };
   engine.onprocessstart = argv => log(argv.join(' '), 'process');
 
-  async function initialize() {
-    if (!ready) ready = (async () => {
-      const started = performance.now();
-      initTimings = {};
-      log('Loading the browser Emscripten tools and sysroot.');
-      await engine.init();
-      const fs = engine.fileSystem;
-      fs.mkdirTree('/working');
-      const version = fs.exists('/emscripten/emscripten-version.txt')
-        ? fs.readFile('/emscripten/emscripten-version.txt', { encoding: 'utf8' }).trim() : 'unknown';
-      log(`Browser Emscripten ${version} initialized.`);
-      initializationDurationMs = performance.now() - started;
-      initTimings.totalMs = +initializationDurationMs.toFixed(1);
-      if (pendingOpfsPackSave && fs.exists('/tmp/archive.pack')) {
-        pendingOpfsPackSave = false;
-        setTimeout(async () => {
-          try {
-            if (!fs.exists('/tmp/archive.pack')) return;
-            const packCopy = fs.readFile('/tmp/archive.pack', { encoding: 'binary' }).slice();
-            try { fs.unlink('/tmp/archive.pack'); } catch {}
-            await saveOpfsRootPack(packCopy);
-          } catch {
-            try { if (fs.exists('/tmp/archive.pack')) fs.unlink('/tmp/archive.pack'); } catch {}
-          }
-        }, 300);
+  // --- 5. Environment fingerprint for safe cross-reload recipe & PCH persistence ---
+  const WORKING_MTIME_BASE_MS = 1735689600000; // 2025-01-01T00:00:00Z
+  let emscriptenVersion = 'unknown';
+  const writtenWorkingFiles = new Map();
+  let cachedEnvFingerprint = null;
+  let hasCompiledOnce = false;
+
+  function hashBytesOrString(data) {
+    let h1 = 0x811c9dc5 >>> 0;
+    let h2 = 0x9e3779b9 >>> 0;
+    let len = 0;
+    if (typeof data === 'string') {
+      len = data.length;
+      for (let i = 0; i < len; i++) {
+        const c = data.charCodeAt(i);
+        h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+        h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
       }
-      return { version, driver: '/emscripten/emcc.py', sysroot: '/emscripten/cache/sysroot' };
-    })();
+    } else if (data) {
+      const bytes = data instanceof Uint8Array
+        ? data
+        : new Uint8Array(data.buffer || data, data.byteOffset || 0, data.byteLength);
+      len = bytes.byteLength;
+      // A one-byte edit in a large header or library must invalidate recipes
+      // and precompiled headers even when the file length stays the same.
+      for (let i = 0; i < len; i++) {
+        const b = bytes[i];
+        h1 = Math.imul(h1 ^ b, 0x01000193) >>> 0;
+        h2 = Math.imul(h2 ^ (bytes[len - 1 - i] + i), 0x85ebca6b) >>> 0;
+      }
+    }
+    return {
+      hash: len.toString(16) + ':' + h1.toString(16).padStart(8, '0') + ':' + h2.toString(16).padStart(8, '0'),
+      mtimeMs: WORKING_MTIME_BASE_MS + ((h1 % 8640000) * 1000)
+    };
+  }
+
+  function getEnvFingerprint() {
+    if (cachedEnvFingerprint) return cachedEnvFingerprint;
+    const keys = Array.from(writtenWorkingFiles.keys()).sort();
+    let acc = emscriptenVersion + '|' + (rootPackMd5 || '');
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      acc += '|' + k + '=' + writtenWorkingFiles.get(k);
+    }
+    cachedEnvFingerprint = hashBytesOrString(acc).hash;
+    return cachedEnvFingerprint;
+  }
+
+  async function initialize() {
+    if (!ready) {
+      const initTask = (async () => {
+        const started = performance.now();
+        initTimings = {};
+        log('Loading the browser Emscripten tools and sysroot.');
+        await engine.init();
+        const fs = engine.fileSystem;
+        fs.mkdirTree('/working');
+        const version = fs.exists('/emscripten/emscripten-version.txt')
+          ? fs.readFile('/emscripten/emscripten-version.txt', { encoding: 'utf8' }).trim() : 'unknown';
+        emscriptenVersion = version;
+        cachedEnvFingerprint = null;
+        log(`Browser Emscripten ${version} initialized.`);
+        initializationDurationMs = performance.now() - started;
+        initTimings.totalMs = +initializationDurationMs.toFixed(1);
+        if (pendingOpfsPackBytes) {
+          const bytesToSave = pendingOpfsPackBytes;
+          pendingOpfsPackBytes = null;
+          setTimeout(async () => {
+            try {
+              await saveOpfsRootPack(bytesToSave);
+            } catch {}
+          }, 0);
+        }
+        return { version, driver: '/emscripten/emcc.py', sysroot: '/emscripten/cache/sysroot' };
+      })().catch(error => {
+        if (ready === initTask) ready = null;
+        pendingOpfsPackBytes = null;
+        opfsRootPackChecked = false;
+        opfsRootPackHandle = null;
+        throw error;
+      });
+      ready = initTask;
+    }
     return ready;
   }
 
@@ -497,16 +739,51 @@ importScripts(
     log(`Compiling ${language === 'c' ? 'C' : 'C++'} visitor source.`, 'status');
     const command = [language === 'c' ? 'emcc' : 'em++', input, language === 'c' ? '-std=gnu11' : '-std=gnu++17', ...options, '-o', `${directory}/${basename}.js`];
 
+    const envFingerprint = getEnvFingerprint();
     let exitCode;
     let usedFastPath = false;
     let fastTimings = null;
+    let builtPchKey = null;
 
-    // Try Direct Fast-Path Pipeline if we already have a recorded recipe for this signature!
+    // Try Direct Fast-Path Pipeline (hydrating persisted recipe + OPFS PCH on warm reloads!)
     if (FastPipeline && NativeJSCompiler && files.length === 0) {
+      const tHydrate0 = performance.now();
+      const { recipe, hydrated: recipeHydrated, bundled: bundledRecipe = false } = await FastPipeline.ensureRecipeLoaded({
+        envFingerprint,
+        language,
+        options,
+        basename
+      });
+      let pchRestoredFromOpfs = false;
+      let opfsPchRestoreMs = 0;
+      if (recipe && PchCache) {
+        const preamble = PchCache.extractPreamble(source);
+        if (preamble) {
+          const objPath = `${directory}/input_0.o`;
+          const clangArgv = recipe.clangArgv.map(a =>
+            a === '__INPUT__' ? input : a === '__OBJ__' ? objPath : a
+          );
+          const tPchRestore0 = performance.now();
+          const restored = await PchCache.tryRestoreFromOpfs({
+            fs,
+            envFingerprint,
+            clangArgv,
+            inputPath: input,
+            objPath,
+            language,
+            preambleText: preamble.preambleText
+          });
+          opfsPchRestoreMs = +(performance.now() - tPchRestore0).toFixed(1);
+          pchRestoredFromOpfs = Boolean(restored && restored.source === 'opfs');
+        }
+      }
+      const hydrateMs = +(performance.now() - tHydrate0).toFixed(1);
+
       const fastRes = FastPipeline.tryFastCompile({
         engine,
         nativeCompiler: NativeJSCompiler,
         pchCache: PchCache,
+        envFingerprint,
         language,
         options,
         basename,
@@ -517,8 +794,16 @@ importScripts(
       });
       if (fastRes) {
         usedFastPath = true;
-        fastTimings = fastRes.timings || null;
+        fastTimings = fastRes.timings ? {
+          ...fastRes.timings,
+          hydrateMs,
+          recipeHydrated,
+          bundledRecipe,
+          pchRestoredFromOpfs,
+          opfsPchRestoreMs
+        } : null;
         exitCode = fastRes.exitCode;
+        builtPchKey = fastRes.builtPchKey || null;
         if (fastRes.stdout?.length) stdout.push(...fastRes.stdout);
         if (fastRes.stderr?.length) stderr.push(...fastRes.stderr);
       }
@@ -527,6 +812,7 @@ importScripts(
     if (!usedFastPath) {
       const recorder = (FastPipeline && files.length === 0)
         ? FastPipeline.createRecorder({
+            envFingerprint,
             language,
             options,
             basename,
@@ -540,12 +826,15 @@ importScripts(
         inputPath: input,
         source,
         language,
+        envFingerprint,
         allowPch: files.length === 0,
-        recorder
+        recorder,
+        builtPchKey: null
       };
       let result;
       try {
         result = await engine.run(...command);
+        builtPchKey = activeCompileContext.builtPchKey || null;
       } finally {
         activeCompileContext = null;
       }
@@ -554,6 +843,16 @@ importScripts(
       if (exitCode === 0 && recorder) {
         recorder.commit(fs);
       }
+    }
+
+    hasCompiledOnce = true;
+
+    // Persist newly built PCH to OPFS asynchronously after compile completes
+    if (builtPchKey && PchCache) {
+      const keyToPersist = builtPchKey;
+      setTimeout(() => {
+        PchCache.persistToOpfs({ fs, envFingerprint, key: keyToPersist });
+      }, 0);
     }
 
     const outputFiles = [];
@@ -612,17 +911,32 @@ importScripts(
     await initialize();
     const fs = engine.fileSystem;
     let headersOrLibsChanged = false;
+    let envChanged = false;
     for (const file of files) {
       if (typeof file.path !== 'string' || !file.path.startsWith('/working/') || file.path.split('/').includes('..')) {
         throw new Error('writeFiles paths must be beneath /working/');
       }
-      if (/\.(?:h|hpp|hh|hxx|inc|js|a)$/i.test(file.path)) {
-        headersOrLibsChanged = true;
+      const payload = file.bytes ?? file.content;
+      const { hash, mtimeMs } = hashBytesOrString(payload);
+      const prevHash = writtenWorkingFiles.get(file.path);
+      if (prevHash !== hash) {
+        writtenWorkingFiles.set(file.path, hash);
+        envChanged = true;
+        if (/\.(?:h|hpp|hh|hxx|inc|js|a)$/i.test(file.path)) {
+          headersOrLibsChanged = true;
+        }
       }
       fs.mkdirTree(file.path.slice(0, file.path.lastIndexOf('/')));
-      fs.writeFile(file.path, file.bytes ?? file.content);
+      fs.writeFile(file.path, payload);
+      try {
+        const looked = fs.FS.lookupPath(file.path);
+        if (looked?.node) looked.node.timestamp = mtimeMs;
+      } catch {}
     }
-    if (headersOrLibsChanged) {
+    if (envChanged) {
+      cachedEnvFingerprint = null;
+    }
+    if (headersOrLibsChanged && hasCompiledOnce) {
       PchCache?.invalidateAll(fs);
       NativeJSCompiler?.clearCache();
       FastPipeline?.clearRecipes();
@@ -645,6 +959,7 @@ importScripts(
 
   self.addEventListener('message', ({ data }) => {
     if (data.channel !== channel) return;
+    activeWorkerOps++;
     queue = queue.then(async () => {
       try {
         let result;
@@ -661,6 +976,8 @@ importScripts(
         self.postMessage({ channel, id: data.id, result }, transfer);
       } catch (error) {
         self.postMessage({ channel, id: data.id, error: error.stack || String(error) });
+      } finally {
+        activeWorkerOps = Math.max(0, activeWorkerOps - 1);
       }
     }).catch(error => {
       self.postMessage({ channel, id: data.id, error: error.stack || String(error) });

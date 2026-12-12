@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Compile while an older GLab tab is open</title>
+<pre id="result">Running…</pre>
+<script type="module">
+// Serve the repository root on a fresh localhost port. Never clear existing data.
+import {Compiler} from '../dist/emscripten-compiler.js?v=10';
+const result = document.querySelector('#result');
+const name = 'gllab-build-cache-v1';
+const timeout = (task, ms) => new Promise((resolve, reject) => {
+  const timer = setTimeout(() => reject(new Error('Compilation stalled behind a cache upgrade.')), ms);
+  task.then(resolve, reject).finally(() => clearTimeout(timer));
+});
+let previous;
+try {
+  previous = await new Promise((resolve, reject) => {
+    const open = indexedDB.open(name, 1);
+    open.onupgradeneeded = () => open.result.createObjectStore('artifacts', {keyPath:'key'});
+    open.onsuccess = () => resolve(open.result);
+    open.onerror = () => reject(new Error('Use a fresh localhost port for this test.'));
+  });
+  // Keep a real v1 connection open. Stub only the compiler backend so no SDK download is needed.
+  const compiler = new Compiler();
+  compiler.init = async () => compiler;
+  let builds = 0;
+  compiler.client.compile = async () => {
+    builds++;
+    return {exitCode:0, stdout:[], stderr:[], command:[], files:[
+      {path:'visitor.wasm', bytes:new Uint8Array([0,97,115,109])},
+      {path:'visitor.js', bytes:new Uint8Array([48])}
+    ]};
+  };
+  const unique = '// Cache migration fixture ' + crypto.randomUUID() + '\n';
+  const run = n => timeout(compiler.compile(unique + 'int main(){return ' + n + ';}'), 3500);
+  await run(0);
+  await run(1);
+  if ((await run(0)).stats?.cacheHit !== 'memory' || builds !== 2) throw new Error('Memory fallback failed.');
+  previous.close();
+  const reopened = await timeout(new Promise((resolve, reject) => {
+    const open = indexedDB.open(name, 2);
+    open.onsuccess = () => resolve(open.result);
+    open.onerror = () => reject(open.error);
+  }), 3500);
+  if (!reopened.objectStoreNames.contains('meta')) throw new Error('Cache migration failed.');
+  reopened.close();
+  await run(2);
+  const recordCount = await timeout(new Promise((resolve, reject) => {
+    const open = indexedDB.open(name, 2);
+    open.onsuccess = () => {
+      const db = open.result;
+      const request = db.transaction('artifacts').objectStore('artifacts').count();
+      request.onsuccess = () => { db.close(); resolve(request.result); };
+      request.onerror = () => reject(request.error);
+    };
+    open.onerror = () => reject(open.error);
+  }), 3500);
+  if (!recordCount) throw new Error('Cache writes did not resume after the old tab closed.');
+  result.textContent = 'PASS';
+} catch (error) {
+  result.textContent = 'FAIL ' + error.message;
+  throw error;
+} finally {
+  previous?.close();
+}
+</script>
+</html>

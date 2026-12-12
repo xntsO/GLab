@@ -7,8 +7,15 @@
 
   const textDecoder = new TextDecoder('utf-8');
   const immutableFileCache = new Map();
+  let immutableFileBytes = 0;
+  const MAX_IMMUTABLE_FILES = 256;
+  const MAX_IMMUTABLE_BYTES = 16 * 1024 * 1024;
   const outputCache = new Map();
+  let outputCacheBytes = 0;
   const MAX_OUTPUT_CACHE = 16;
+  const MAX_OUTPUT_CACHE_BYTES = 8 * 1024 * 1024;
+  const compiledRunnerCache = new Map();
+  const MAX_COMPILED_RUNNERS = 4;
 
   // POSIX path helpers matching Node's path module for Emscripten's JS compiler.
   function normalizePath(p) {
@@ -112,13 +119,35 @@
     return str.length.toString(16) + ':' + h1.toString(16) + ':' + h2.toString(16);
   }
 
+  function putImmutableFileCache(absPath, text) {
+    const sizeBytes = text.length * 2;
+    if (sizeBytes > MAX_IMMUTABLE_BYTES) return;
+    const prev = immutableFileCache.get(absPath);
+    if (prev !== undefined) {
+      immutableFileBytes = Math.max(0, immutableFileBytes - prev.length * 2);
+      immutableFileCache.delete(absPath);
+    }
+    immutableFileCache.set(absPath, text);
+    immutableFileBytes += sizeBytes;
+    while (immutableFileCache.size > MAX_IMMUTABLE_FILES || immutableFileBytes > MAX_IMMUTABLE_BYTES) {
+      const oldestKey = immutableFileCache.keys().next().value;
+      if (oldestKey === undefined || oldestKey === absPath) break;
+      const victim = immutableFileCache.get(oldestKey);
+      immutableFileCache.delete(oldestKey);
+      immutableFileBytes = Math.max(0, immutableFileBytes - (victim ? victim.length * 2 : 0));
+    }
+  }
+
   function readMemfsText(fileSystem, absPath) {
     const isImmutable = absPath.startsWith('/emscripten/');
     if (isImmutable && immutableFileCache.has(absPath)) {
-      return immutableFileCache.get(absPath);
+      const cached = immutableFileCache.get(absPath);
+      immutableFileCache.delete(absPath);
+      immutableFileCache.set(absPath, cached);
+      return cached;
     }
     const text = fileSystem.readFile(absPath, { encoding: 'utf8' });
-    if (isImmutable) immutableFileCache.set(absPath, text);
+    if (isImmutable) putImmutableFileCache(absPath, text);
     return text;
   }
 
@@ -196,12 +225,41 @@
   }
 
   function putOutputCache(key, value) {
-    if (outputCache.has(key)) outputCache.delete(key);
-    outputCache.set(key, value);
-    if (outputCache.size > MAX_OUTPUT_CACHE) {
-      const oldest = outputCache.keys().next().value;
-      outputCache.delete(oldest);
+    const sizeBytes = ((value.stdout?.length || 0) + (value.stderr?.length || 0)) * 2;
+    if (sizeBytes > MAX_OUTPUT_CACHE_BYTES) return;
+    const prev = outputCache.get(key);
+    if (prev) {
+      outputCacheBytes = Math.max(0, outputCacheBytes - (prev.sizeBytes || 0));
+      outputCache.delete(key);
     }
+    outputCache.set(key, { stdout: value.stdout, stderr: value.stderr, sizeBytes });
+    outputCacheBytes += sizeBytes;
+    while (outputCache.size > MAX_OUTPUT_CACHE || outputCacheBytes > MAX_OUTPUT_CACHE_BYTES) {
+      const oldest = outputCache.keys().next().value;
+      if (oldest === undefined || oldest === key) break;
+      const victim = outputCache.get(oldest);
+      outputCache.delete(oldest);
+      outputCacheBytes = Math.max(0, outputCacheBytes - (victim?.sizeBytes || 0));
+    }
+  }
+
+  function getCompiledRunner(fileSystem, scriptPath) {
+    const isImmutable = scriptPath.startsWith('/emscripten/');
+    if (isImmutable && compiledRunnerCache.has(scriptPath)) {
+      const runner = compiledRunnerCache.get(scriptPath);
+      compiledRunnerCache.delete(scriptPath);
+      compiledRunnerCache.set(scriptPath, runner);
+      return runner;
+    }
+    const compilerSource = stripShebang(readMemfsText(fileSystem, scriptPath));
+    const runner = new Function('exports', 'require', 'module', '__filename', '__dirname', compilerSource);
+    if (isImmutable) {
+      compiledRunnerCache.set(scriptPath, runner);
+      while (compiledRunnerCache.size > MAX_COMPILED_RUNNERS) {
+        compiledRunnerCache.delete(compiledRunnerCache.keys().next().value);
+      }
+    }
+    return runner;
   }
 
   function stripShebang(code) {
@@ -316,8 +374,7 @@
       G.global = G;
       G.process = nodeProcess;
 
-      const compilerSource = stripShebang(readMemfsText(fileSystem, scriptPath));
-      const runner = new Function('exports', 'require', 'module', '__filename', '__dirname', compilerSource);
+      const runner = getCompiledRunner(fileSystem, scriptPath);
       const mod = { exports: {} };
       runner(mod.exports, nodeRequire, mod, scriptPath, dirName);
 
@@ -363,11 +420,23 @@
 
   function clearCache() {
     outputCache.clear();
+    outputCacheBytes = 0;
+  }
+
+  function getCacheStats() {
+    return {
+      outputEntries: outputCache.size,
+      outputBytes: outputCacheBytes,
+      immutableEntries: immutableFileCache.size,
+      immutableBytes: immutableFileBytes,
+      runnerEntries: compiledRunnerCache.size
+    };
   }
 
   self.GLLabNativeJSCompiler = {
     runCompilerJS,
     clearCache,
+    getCacheStats,
     fastHashString,
     nodePath
   };

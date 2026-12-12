@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Live workspace check, graphics inspection and recovery</title>
+<pre id="result">Running…</pre>
+<script type="module">
+const result = document.getElementById('result');
+const frame = document.createElement('iframe');
+frame.width = '1100';
+frame.height = '740';
+frame.title = 'GL Lab under test';
+let count = 0;
+function check(condition, text) {
+  if (!condition) throw new Error(text);
+  count++;
+}
+async function until(condition, message) {
+  const start = performance.now();
+  while (!condition()) {
+    if (performance.now() - start > 120000) throw new Error(message);
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+}
+try {
+  check(!Object.keys(localStorage).some(k => /^gllab:(draft|version):/.test(k)),
+    'Choose a fresh localhost port. Existing work will not be changed.');
+  frame.src = '../dist/';
+  await new Promise(resolve => {
+    frame.onload = resolve;
+    document.body.append(frame);
+  });
+  const doc = frame.contentDocument;
+  const el = id => doc.getElementById(id);
+  const cm = doc.querySelector('.CodeMirror').CodeMirror;
+  const initial = cm.getValue();
+  const phase = () => el('buildSteps').dataset.phase;
+  const runtimes = () => doc.querySelectorAll('iframe[title^="Isolated"]').length;
+  el('runBtn').click();
+  await until(() => phase() === 'running' && !el('inspectBtn').disabled, 'First drawing failed.');
+  const canvas = el('canvas'), pixels = canvas.toDataURL(), log = el('consoleOutput').textContent;
+  check(runtimes() === 1, 'Expected one live runtime.');
+  el('compilerOptionsBtn').click();
+  el('checkSetup').click();
+  el('checkSetup').click();
+  check(runtimes() === 1 && el('checkSetup').textContent === 'Check setup', 'Cancellation broke the open program.');
+  el('checkSetup').click();
+  await until(() => el('checkResult').dataset.state, 'Setup check timed out.');
+  check(el('checkResult').dataset.state === 'pass', el('checkResult').textContent);
+  check(el('canvas') === canvas && pixels === canvas.toDataURL(), 'Setup check replaced the drawing.');
+  check(runtimes() === 1 && cm.getValue() === initial && el('consoleOutput').textContent === log,
+    'Setup check changed the source or console, or left an extra runtime.');
+  el('closeCompilerOptions').click();
+  el('inspectBtn').click();
+  el('pointPicker').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter', bubbles:true}));
+  check(el('pointColor').textContent === 'RGB 0, 0, 255', 'Unexpected triangle color.');
+  el('insertVertex').click();
+  check(!el('placementBar').hidden && cm.getValue() === initial, 'Inserting a sample requires confirmation.');
+  check(cm.getLine(cm.getCursor().line).trim().startsWith('glVertex2f'), 'A sample must never replace a header.');
+  cm.setCursor({line:0,ch:0});
+  check(el('placeCode').disabled, 'Headers should be protected from a misplaced drawing command.');
+  cm.setCursor({line:7,ch:10});
+  el('placeCode').click();
+  check(cm.getValue() === initial.replace('glVertex2f(100.0, 100.0);','glVertex2f(250, 250);'), 'Wrong vertex replacement.');
+  cm.undo();
+  check(cm.getValue() === initial, 'Undo must restore the whole statement.');
+  cm.setValue(initial.replace('glEnd();','glEnd()'));
+  el('runBtn').click();
+  await until(() => phase() === 'error', 'Expected a compiler error.');
+  check(!el('fixError').hidden && !el('previousOutput').hidden, 'Missing fix or stale output warning.');
+  el('fixError').click();
+  check(cm.getValue() === initial, 'Incorrect semicolon fix.');
+  el('runBtn').click();
+  await until(() => phase() === 'running' && !el('inspectBtn').disabled, 'Could not run after correcting the source.');
+  el('stopBtn').click();
+  check(runtimes() === 0, 'Stop did not release the program.');
+  frame.remove();
+  for (const key of Object.keys(localStorage)) {
+    if (/^gllab:(draft:v1:custom$|version:v1:custom:)/.test(key)) localStorage.removeItem(key);
+  }
+  result.textContent = 'PASS ' + count;
+} catch (error) {
+  result.textContent = 'FAIL ' + error.message;
+  throw error;
+}
+</script>
+</html>

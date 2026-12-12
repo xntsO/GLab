@@ -18,7 +18,8 @@ export const legacyGLLinkArguments = [
 async function fetchTextResource(name, signal) {
   const response = await fetch(new URL('./compat/' + name + cacheQuery, import.meta.url), {signal});
   if (!response.ok) throw new Error('Cannot load GL Lab graphics support: ' + name);
-  return {path: directory + '/' + name, content: await response.text()};
+  // Keep compiler inputs identical on LF deployments and CRLF checkouts.
+  return {path: directory + '/' + name, content: (await response.text()).replace(/\r\n?/g, '\n')};
 }
 async function fetchPrebuiltArchive(signal) {
   try {

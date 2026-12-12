@@ -11,6 +11,12 @@
   const textDecoder = new TextDecoder('utf-8');
   const recipes = new Map();
   const MAX_RECIPES = 16;
+  const RECIPE_IDB_NAME = 'gllab-fast-recipes-v1';
+  const RECIPE_IDB_STORE = 'recipes';
+  const RECIPE_SCHEMA_VERSION = 1;
+  const MAX_PERSISTED_RECIPES = 12;
+  let recipeDbPromise = null;
+  let recipeWriteQueue = Promise.resolve();
 
   // =========================================================================
   // 1. Minimal WebAssembly binary reader matching Emscripten extract_metadata.py
@@ -757,8 +763,180 @@
     return true;
   }
 
-  function makeRecipeKey({ language, options, basename }) {
-    return JSON.stringify([language, options, basename]);
+  function makeRecipeKey({ envFingerprint = '', language, options, basename }) {
+    return JSON.stringify([envFingerprint, language, options, basename]);
+  }
+
+  function putRecipeInMemory(key, recipe) {
+    if (recipes.has(key)) recipes.delete(key);
+    recipes.set(key, recipe);
+    while (recipes.size > MAX_RECIPES) {
+      recipes.delete(recipes.keys().next().value);
+    }
+  }
+
+  function isValidPersistedRecipe(r) {
+    return Boolean(
+      r &&
+      Array.isArray(r.clangArgv) &&
+      Array.isArray(r.ldArgv) &&
+      Array.isArray(r.finalizeArgv) &&
+      r.baseSettings && typeof r.baseSettings === 'object' &&
+      Array.isArray(r.staticDefaultLibFuncs) &&
+      Array.isArray(r.staticExportedFunctions) &&
+      typeof r.jsPrefix === 'string' &&
+      typeof r.jsSuffix === 'string' &&
+      settingsEligibleForFastPath(r.baseSettings)
+    );
+  }
+
+  function openRecipeDb() {
+    if (recipeDbPromise) return recipeDbPromise;
+    if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+    const pendingOpen = new Promise(resolve => {
+      try {
+        const req = indexedDB.open(RECIPE_IDB_NAME, 1);
+        // Another tab might be holding a pending IDB operation. Don't queue
+        // further opens behind it or hold up an ordinary compiler build.
+        let bypassed = false;
+        const bypass = () => { bypassed = true; resolve(null); };
+        const timeout = setTimeout(bypass, 1500);
+        req.onblocked = bypass;
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(RECIPE_IDB_STORE)) {
+            const store = db.createObjectStore(RECIPE_IDB_STORE, { keyPath: 'key' });
+            store.createIndex('updatedAt', 'updatedAt', { unique: false });
+          }
+        };
+        req.onsuccess = () => {
+          clearTimeout(timeout);
+          const db = req.result;
+          const connection = bypassed ? Promise.resolve(db) : pendingOpen;
+          recipeDbPromise = connection;
+          const clearOnClose = () => {
+            if (recipeDbPromise === connection) recipeDbPromise = null;
+          };
+          db.onversionchange = () => {
+            try { db.close(); } catch {}
+            clearOnClose();
+          };
+          db.onclose = clearOnClose;
+          resolve(db);
+        };
+        req.onerror = () => {
+          clearTimeout(timeout);
+          if (recipeDbPromise === pendingOpen) recipeDbPromise = null;
+          resolve(null);
+        };
+      } catch {
+        resolve(null);
+      }
+    });
+    recipeDbPromise = pendingOpen;
+    return pendingOpen;
+  }
+
+  function persistRecipe(key, recipe) {
+    recipeWriteQueue = recipeWriteQueue.then(async () => {
+      const db = await openRecipeDb();
+      if (!db) return;
+      try {
+        const updatedAt = Date.now();
+        await new Promise(resolve => {
+          const tx = db.transaction(RECIPE_IDB_STORE, 'readwrite');
+          const store = tx.objectStore(RECIPE_IDB_STORE);
+          store.put({ key, schemaVersion: RECIPE_SCHEMA_VERSION, recipe, updatedAt });
+          const idxReq = store.index('updatedAt').openKeyCursor();
+          const orderedKeys = [];
+          idxReq.onsuccess = () => {
+            const cursor = idxReq.result;
+            if (cursor) {
+              orderedKeys.push(cursor.primaryKey);
+              cursor.continue();
+            } else if (orderedKeys.length > MAX_PERSISTED_RECIPES) {
+              let toDelete = orderedKeys.length - MAX_PERSISTED_RECIPES;
+              for (let i = 0; i < orderedKeys.length && toDelete > 0; i++) {
+                if (orderedKeys[i] === key) continue;
+                store.delete(orderedKeys[i]);
+                toDelete--;
+              }
+            }
+          };
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+          tx.onabort = () => resolve();
+        });
+      } catch {}
+    }).catch(() => {});
+    return recipeWriteQueue;
+  }
+
+  function getRecipe({ envFingerprint = '', language, options, basename }) {
+    const key = makeRecipeKey({ envFingerprint, language, options, basename });
+    return recipes.get(key) || null;
+  }
+
+  let graphicsRecipes;
+  async function readGraphicsRecipes() {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 1800);
+    try {
+      const response = await fetch('./graphics-recipes.json?v=1', {signal:controller.signal});
+      if (!response.ok) return [];
+      const entries = await response.json();
+      return Array.isArray(entries) ? entries : [];
+    } catch { return []; }
+    finally { clearTimeout(timeout); }
+  }
+
+  // These settings were recorded by the full compiler from the two stock
+  // graphics builds. Changed flags, headers, libraries or SDK skip them.
+  // Every source still goes through Clang, linking and module generation.
+  async function bundledRecipe(key, options) {
+    const miss = {recipe:null, hydrated:false};
+    if (!options.includes('/working/gl4es/libGL.a')) return miss;
+    graphicsRecipes ??= readGraphicsRecipes();
+    const record = (await graphicsRecipes).find(entry => entry?.key === key);
+    if (!record || record.schemaVersion !== RECIPE_SCHEMA_VERSION || !isValidPersistedRecipe(record.recipe)) return miss;
+    putRecipeInMemory(key, record.recipe);
+    persistRecipe(key, record.recipe);
+    return {recipe:record.recipe, hydrated:true, bundled:true};
+  }
+
+  async function ensureRecipeLoaded({ envFingerprint = '', language, options, basename }) {
+    const key = makeRecipeKey({ envFingerprint, language, options, basename });
+    const existing = recipes.get(key);
+    if (existing) return { recipe: existing, hydrated: false };
+    const db = await openRecipeDb();
+    if (!db) return bundledRecipe(key, options);
+    const record = await new Promise(resolve => {
+      try {
+        const tx = db.transaction(RECIPE_IDB_STORE, 'readonly');
+        const req = tx.objectStore(RECIPE_IDB_STORE).get(key);
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+    if (!record || record.schemaVersion !== RECIPE_SCHEMA_VERSION || !isValidPersistedRecipe(record.recipe)) {
+      return bundledRecipe(key, options);
+    }
+    putRecipeInMemory(key, record.recipe);
+    // Touch updatedAt asynchronously for LRU
+    recipeWriteQueue = recipeWriteQueue.then(async () => {
+      try {
+        const tx = db.transaction(RECIPE_IDB_STORE, 'readwrite');
+        tx.objectStore(RECIPE_IDB_STORE).put({
+          key,
+          schemaVersion: RECIPE_SCHEMA_VERSION,
+          recipe: record.recipe,
+          updatedAt: Date.now()
+        });
+      } catch {}
+    }).catch(() => {});
+    return { recipe: record.recipe, hydrated: true };
   }
 
   const EMSCRIPTEN_LICENSE_RE = /\/\*\*?(\s*\*?\s*@license)?(\s*\*?\s*Copyright \d+ The Emscripten Authors\s*\*?\s*SPDX-License-Identifier: MIT)+\s*\*\//g;
@@ -767,9 +945,9 @@
     return js.replace(EMSCRIPTEN_LICENSE_RE, '');
   }
 
-  function createRecorder({ language, options, basename, inputPath, wasmPath, jsPath }) {
+  function createRecorder({ envFingerprint = '', language, options, basename, inputPath, wasmPath, jsPath }) {
     return {
-      key: makeRecipeKey({ language, options, basename }),
+      key: makeRecipeKey({ envFingerprint, language, options, basename }),
       inputPath,
       wasmPath,
       jsPath,
@@ -946,11 +1124,8 @@
           stripLicense
         };
 
-        if (recipes.has(this.key)) recipes.delete(this.key);
-        recipes.set(this.key, recipe);
-        if (recipes.size > MAX_RECIPES) {
-          recipes.delete(recipes.keys().next().value);
-        }
+        putRecipeInMemory(this.key, recipe);
+        persistRecipe(this.key, recipe);
         return true;
       }
     };
@@ -977,6 +1152,7 @@
     engine,
     nativeCompiler,
     pchCache,
+    envFingerprint = '',
     language,
     options,
     basename,
@@ -985,9 +1161,12 @@
     directory,
     allowPch
   }) {
-    const key = makeRecipeKey({ language, options, basename });
+    const key = makeRecipeKey({ envFingerprint, language, options, basename });
     const recipe = recipes.get(key);
     if (!recipe) return null;
+    // Promote LRU on hit
+    recipes.delete(key);
+    recipes.set(key, recipe);
 
     const fs = engine.fileSystem;
     const objPath = `${directory}/input_0.o`;
@@ -1002,6 +1181,7 @@
     const timings = {};
     let t0 = performance.now();
     let clangRes = null;
+    let builtPchKey = null;
     const preamble = (allowPch && pchCache) ? pchCache.extractPreamble(source) : null;
     if (preamble) {
       const tPch0 = performance.now();
@@ -1018,13 +1198,15 @@
       timings.pchLookupMs = +(performance.now() - tPch0).toFixed(1);
       timings.pchHit = Boolean(pchInfo?.hit);
       if (pchInfo) {
+        if (!pchInfo.hit) builtPchKey = pchInfo.key;
         fs.writeFile(inputPath, preamble.strippedSource);
         const pchArgv = [clangArgv[0], '-include-pch', pchInfo.pchPath, ...clangArgv.slice(1)];
         const tC0 = performance.now();
         clangRes = execToolDirect(engine, pchArgv, '/working');
         timings.clangMs = +(performance.now() - tC0).toFixed(1);
         if (clangRes.returncode !== 0 && /PCH|precompiled header|AST file|cannot be used|was compiled with|has been modified/i.test(clangRes.stderr || '')) {
-          pchCache.invalidateEntry(fs, pchInfo.key);
+          pchCache.invalidateEntry(fs, pchInfo.key, envFingerprint);
+          builtPchKey = null;
           fs.writeFile(inputPath, source);
           clangRes = null;
         }
@@ -1044,7 +1226,8 @@
         exitCode: clangRes.returncode,
         stdout: clangRes.stdout ? clangRes.stdout.split('\n') : [],
         stderr: clangRes.stderr ? clangRes.stderr.split('\n') : [],
-        timings
+        timings,
+        builtPchKey
       };
     }
 
@@ -1133,7 +1316,8 @@
         exitCode: 0,
         stdout: outLines,
         stderr: errLines,
-        timings
+        timings,
+        builtPchKey
       };
     } catch {
       return cleanupAndFallback();
@@ -1147,6 +1331,8 @@
   self.GLLabFastPipeline = {
     createRecorder,
     tryFastCompile,
+    getRecipe,
+    ensureRecipeLoaded,
     clearRecipes,
     extractMetadata,
     updateMetadata

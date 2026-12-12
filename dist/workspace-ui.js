@@ -20,8 +20,12 @@ themeButton.addEventListener('click', () => {
 });
 updateThemeButton();
 
+let refreshQueued = false;
 function refreshEditor() {
+  if (refreshQueued) return;
+  refreshQueued = true;
   requestAnimationFrame(() => {
+    refreshQueued = false;
     document.querySelector('.CodeMirror')?.CodeMirror?.refresh();
   });
 }
@@ -70,12 +74,14 @@ mobile.addEventListener('change', refreshEditor);
 window.addEventListener('resize', refreshEditor);
 window.addEventListener('pageshow', refreshEditor);
 
-// Every new program opens in the editor, including a lab selected from the drawer.
-for (const id of ['newBtn', 'confirmReplace', 'confirmReset']) {
-  document.getElementById(id).addEventListener('click', () => selectView('editor'));
-}
-document.getElementById('sidebar').addEventListener('click', event => {
-  if (event.target.closest('.lab-button')) selectView('editor');
+// Only reveal desktop graphics after a real frame. A console program should
+// not disturb the user's panel layout, and editing may continue during a build.
+window.addEventListener('gllab:frame', () => {
+  if (!mobile.matches && !layout.output) {
+    layout.output = true;
+    beforeFocus = null;
+    applyLayout();
+  }
 });
 
 // On narrower screens the file actions live in a File menu. It is a disclosure of the same buttons.
@@ -101,7 +107,7 @@ fileActions.addEventListener('click', event => {
 }, true);
 fileActions.addEventListener('keydown', event => {
   if (!menuMode.matches || !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
-  const items = Array.from(fileActions.querySelectorAll('button'));
+  const items = Array.from(fileActions.querySelectorAll('button:not(:disabled)'));
   const index = items.indexOf(document.activeElement);
   const next = { ArrowDown: index + 1, ArrowUp: index - 1, Home: 0, End: items.length - 1 }[event.key];
   event.preventDefault();

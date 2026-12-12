@@ -12,4 +12,6 @@ The root MIT license covers original GLab code. Bundled third-party code, binari
 | Atkinson Hyperlegible Next and Mono | SIL Open Font License texts in `dist/vendor/fonts/OFL-Atkinson-Hyperlegible-Next.txt` and `OFL-Atkinson-Hyperlegible-Mono.txt` |
 | Older wasm-clang assets retained in the tree | `dist/vendor/compiler/LICENSE`, `LICENSE.llvm`, and `README.txt` |
 
+The compressed files in `dist/prebuilt/` contain the starter examples compiled with the bundled Emscripten toolchain and linked with the applicable runtime and graphics libraries listed above. Their source is in `dist/programs.js` and `dist/starters.js`. See the README for the regeneration procedure.
+
 Compiler asset hashes are recorded in `dist/emscripten/toolchain/manifest.json`. Its notices distinguish known source references from executable versions that were not fully recorded upstream. No broader version/provenance guarantee is implied.

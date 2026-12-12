@@ -1,0 +1,254 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Compiler performance and resilience regression test</title>
+<pre id="result">Running…</pre>
+<script type="module">
+// Serve the repository root on a fresh localhost port and open this file.
+import {Compiler} from '../dist/emscripten-compiler.js?v=10';
+
+const result = document.querySelector('#result');
+const log = [];
+
+function check(condition, message) {
+  if (!condition) throw new Error(message);
+}
+
+function note(line) {
+  log.push(line);
+  result.textContent = log.join('\n');
+}
+
+function validWasm(files) {
+  const wasm = files.find(f => f.path === 'visitor.wasm');
+  const js = files.find(f => f.path === 'visitor.js');
+  if (!wasm || !js) return false;
+  const b = wasm.bytes;
+  return b.byteLength > 64 && b[0] === 0x00 && b[1] === 0x61 && b[2] === 0x73 && b[3] === 0x6d;
+}
+
+const simpleGfx = `#include <GL/glut.h>
+#include <string>
+
+void display(void) {
+  glClear(GL_COLOR_BUFFER_BIT);
+  glBegin(GL_TRIANGLES);
+  glVertex2f(0.0f, 0.0f);
+  glVertex2f(1.0f, 0.0f);
+  glVertex2f(0.0f, 1.0f);
+  glEnd();
+  glFlush();
+}
+
+int main(int argc, char** argv) {
+  std::string title = "GL Lab Test";
+  glutInit(&argc, argv);
+  glutCreateWindow(title.c_str());
+  glutDisplayFunc(display);
+  glutMainLoop();
+  return 0;
+}
+`;
+
+const compatAndExceptions = `#include <windows.h>
+#include <conio.h>
+#include <GL/GLUT.h>
+#include <stdexcept>
+
+int checkValue(int v) {
+  if (v < 0) throw std::runtime_error("neg");
+  return v + 1;
+}
+
+void display(void) {
+  glClear(GL_COLOR_BUFFER_BIT);
+  glFlush();
+}
+
+int main(int argc, char** argv) {
+  DWORD d = TRUE;
+  int x = 0;
+  try { x = checkValue(-1); } catch (const std::exception&) { x = (int)d; }
+  Sleep(0);
+  glutInit(&argc, argv);
+  glutCreateWindow("Compat");
+  glutDisplayFunc(display);
+  glutMainLoop();
+  return x;
+}
+`;
+
+// Line 9 has an intentional type/undeclared identifier error.
+const errorOnLine9 = `#include <GL/glut.h>
+#include <string>
+
+int main(void) {
+  std::string s = "ok";
+  int a = 1;
+  int b = 2;
+  int c = a + b;
+  return undeclared_symbol_line_9 + c;
+}
+`;
+
+const nonGraphicsC = `#include <stdio.h>
+int main(void) {
+  printf("hello-c\\n");
+  return 0;
+}
+`;
+
+try {
+  // 1. Clean recovery when worker creation or initialization fails!
+  const NativeWorker = window.Worker;
+  let injectedFailures = 0;
+  window.Worker = class FailingOnceWorker {
+    constructor() {
+      injectedFailures++;
+      this.onmessage = null;
+      this.onerror = null;
+      this.onmessageerror = null;
+      setTimeout(() => {
+        if (this.onerror) this.onerror({ message: 'Simulated worker download failure' });
+      }, 10);
+    }
+    postMessage() {}
+    terminate() {}
+  };
+
+  const compiler = new Compiler();
+  const progressMessages = [];
+  compiler.onProgress = msg => progressMessages.push(msg);
+
+  let initFailed = false;
+  try {
+    await compiler.init(msg => progressMessages.push(msg));
+  } catch (err) {
+    initFailed = /Simulated worker download failure/.test(String(err));
+  }
+  window.Worker = NativeWorker;
+  check(initFailed && injectedFailures === 1, 'Failed worker init did not reject cleanly');
+  check(compiler.ready === false, 'Compiler stayed marked ready after init failure');
+  note('1. Worker init failure rejected cleanly');
+
+  // 2. Compile-before-init recovery after failed init + direct-js unpack verification
+  const r1 = await compiler.compile(simpleGfx, { language: 'cpp' });
+  check(validWasm(r1.artifact.files), 'First compile did not emit valid visitor.js + visitor.wasm');
+  check(progressMessages.length > 0, 'Compiler.onProgress did not receive status updates');
+  check(r1.stats?.initTimings?.unpackMode === 'direct-js', 'Expected native direct-js root.pack unpacker');
+  check(r1.stats?.fastTimings?.bundledRecipe === true, 'Fresh graphics compile did not use exact bundled settings');
+  check((r1.stats?.heapBytes?.filesystem || 0) <= 64 * 1024 * 1024, 'Filesystem Wasm heap bloated beyond 64 MB: ' + r1.stats?.heapBytes?.filesystem);
+  note(`2. Compile-before-init recovered cleanly (direct-js unpack=${r1.stats.initTimings.wasmPackageUnpackMs}ms, fsHeap=${r1.stats.heapBytes.filesystem})`);
+
+  // 3. Edit-build uses FastPipeline + PCH hit
+  const r2 = await compiler.compile(simpleGfx.replace('GL Lab Test', 'GL Lab Edit 2'), { language: 'cpp' });
+  check(validWasm(r2.artifact.files), 'Edit compile did not emit valid JS + Wasm');
+  check(r2.stats?.usedFastPath === true, 'Expected fast-path compile on edit-build');
+  check(r2.stats?.fastTimings?.pchHit === true, 'Expected PCH hit on edit-build');
+  note(`3. Edit-build fast-path + PCH hit (${r2.elapsedMs.toFixed(0)}ms)`);
+
+  // 4. Exact 1-based line number mapping in diagnostics with PCH active
+  let line9Error = null;
+  try {
+    await compiler.compile(errorOnLine9, { language: 'cpp' });
+  } catch (err) {
+    line9Error = err;
+  }
+  check(line9Error && /:9:/.test(line9Error.diagnostics || line9Error.message), 'Diagnostics lost exact line 9 mapping: ' + (line9Error?.diagnostics || line9Error?.message));
+  note('4. PCH diagnostics preserved exact line 9 mapping');
+
+  // 5. Compatibility headers + C++ exceptions + C11 compile
+  const rCompat = await compiler.compile(compatAndExceptions, { language: 'cpp' });
+  check(validWasm(rCompat.artifact.files), 'Compatibility/exceptions program failed to compile');
+  const rC = await compiler.compile(nonGraphicsC, { language: 'c' });
+  check(validWasm(rC.artifact.files), 'Non-graphics C program failed to compile');
+  note('5. Compat headers, C++ exceptions, and C11 compiled cleanly');
+
+  // 6. Memory cache hit returns isolated cloned buffers
+  const rMem = await compiler.compile(simpleGfx, { language: 'cpp' });
+  check(rMem.stats?.cacheHit === 'memory', 'Expected memory cache hit on identical source');
+  check(validWasm(rMem.artifact.files), 'Memory cache hit returned invalid artifact');
+  note('6. Memory cache hit verified');
+
+  // 7. IndexedDB pruning uses metadata store ONLY (never reads artifacts.getAll())
+  const artifactsGetAllCalls = [];
+  const origGetAll = IDBObjectStore.prototype.getAll;
+  IDBObjectStore.prototype.getAll = function (...args) {
+    if (this.name === 'artifacts') artifactsGetAllCalls.push(new Error().stack);
+    return origGetAll.apply(this, args);
+  };
+  try {
+    // Seed 32 lightweight dummy records into IDB to trigger pruning (> MAX_IDB_ENTRIES = 30)
+    const db = await new Promise((resolve, reject) => {
+      const req = indexedDB.open('gllab-build-cache-v1', 2);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    const dummyWasm = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0]);
+    const dummyJs = new Uint8Array([47, 47, 10]);
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(['artifacts', 'meta'], 'readwrite');
+      const aStore = tx.objectStore('artifacts');
+      const mStore = tx.objectStore('meta');
+      for (let i = 0; i < 32; i++) {
+        const key = 'prune-test-' + i;
+        const ts = 1000 + i;
+        aStore.put({ key, files: [{ path: 'visitor.wasm', bytes: dummyWasm }, { path: 'visitor.js', bytes: dummyJs }], diagnostics: '', command: [], engine: 'Emscripten/GL4ES', sizeBytes: 11, updatedAt: ts });
+        mStore.put({ key, sizeBytes: 11, updatedAt: ts });
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+
+    // Trigger a fresh compile that writes to IDB and prunes
+    const rPrune = await compiler.compile(simpleGfx.replace('GL Lab Test', 'GL Lab Prune Trigger ' + Date.now()), { language: 'cpp' });
+    check(validWasm(rPrune.artifact.files), 'Prune-trigger compile failed');
+    // Allow serialized IDB write+prune queue to finish
+    await new Promise(r => setTimeout(r, 300));
+
+    const [artifactCount, metaCount] = await new Promise((resolve, reject) => {
+      const tx = db.transaction(['artifacts', 'meta'], 'readonly');
+      const c1 = tx.objectStore('artifacts').count();
+      const c2 = tx.objectStore('meta').count();
+      let a = 0, m = 0;
+      c1.onsuccess = () => { a = c1.result; };
+      c2.onsuccess = () => { m = c2.result; };
+      tx.oncomplete = () => resolve([a, m]);
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+    check(artifactsGetAllCalls.length === 0, 'IDB pruning called artifacts.getAll()!');
+    check(artifactCount <= 30 && metaCount <= 30 && artifactCount === metaCount, `IDB pruning failed: artifacts=${artifactCount}, meta=${metaCount}`);
+    note(`7. IDB metadata-only pruning verified (artifacts=${artifactCount}, meta=${metaCount}, artifacts.getAll calls=0)`);
+  } finally {
+    IDBObjectStore.prototype.getAll = origGetAll;
+  }
+
+  // 8. Abort/cancel (stop()) aborts cleanly and allows subsequent recovery!
+  const pendingCompile = compiler.compile(simpleGfx.replace('GL Lab Test', 'GL Lab Aborted ' + Date.now()), { language: 'cpp' });
+  compiler.stop();
+  let aborted = false;
+  try {
+    await pendingCompile;
+  } catch {
+    aborted = true;
+  }
+  check(aborted, 'compiler.stop() did not abort in-flight compile');
+
+  // Allow OPFS writes from first worker to settle, then compile with restarted worker!
+  await new Promise(r => setTimeout(r, 200));
+  const rRecovered = await compiler.compile(simpleGfx.replace('GL Lab Test', 'GL Lab Post-Stop ' + Date.now()), { language: 'cpp' });
+  check(validWasm(rRecovered.artifact.files), 'Compiler did not recover cleanly after stop()');
+  check(rRecovered.stats?.usedFastPath === true, 'Restarted worker did not hydrate persisted fast-path recipe');
+  check(rRecovered.stats?.fastTimings?.recipeHydrated === true, 'Expected recipeHydrated=true in fresh worker');
+  check(!rRecovered.stats?.fastTimings?.bundledRecipe, 'Restart should reuse persisted settings');
+  note(`8. stop() abort + clean recovery + persisted recipe hydration verified (pchRestoredFromOpfs=${rRecovered.stats?.fastTimings?.pchRestoredFromOpfs})`);
+
+  compiler.stop();
+  note('PASS');
+} catch (error) {
+  result.textContent = log.join('\n') + '\nFAIL: ' + (error?.stack || error?.message || String(error));
+  throw error;
+}
+</script>
+</html>

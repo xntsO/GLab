@@ -164,6 +164,47 @@ kbd{font:inherit}
 .cm-s-default .cm-comment{color:var(--subtle);font-style:italic}
 .cm-s-default .cm-operator{color:var(--muted)}
 .CodeMirror-matchingbracket{color:var(--ink)!important;background:var(--selection);outline:1px solid var(--accent)}
+/* Completion rows use a fixed height so the full local index can be scrolled. */
+#completionMenu,#parameterHint{
+  position:fixed;z-index:18;overflow:hidden;border:1px solid var(--line-strong);border-radius:7px;
+  background:var(--surface);color:var(--code);box-shadow:0 5px 18px #0003;font:13px/1.45 var(--font-code);
+  user-select:none;-webkit-user-select:none}
+#completionMenu{--row-height:29px;width:390px;container-type:inline-size}
+#completionList{overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:var(--line-strong) transparent;touch-action:pan-y}
+#completionRows{position:relative}
+.completion-row{
+  position:absolute;left:0;right:0;height:var(--row-height);display:flex;align-items:center;
+  padding:0 10px 0 7px;cursor:pointer;white-space:nowrap;overflow:hidden}
+.completion-row[aria-selected=true]{background:var(--selection);box-shadow:inset 2px 0 var(--accent)}
+@media (hover:hover){.completion-row[aria-selected=false]:hover{background:var(--hover)}}
+.completion-icon{width:21px;margin-right:5px;text-align:center;flex:none;font-weight:700;color:var(--code-type)}
+.completion-icon.function{color:var(--code-keyword);font:italic 700 17px var(--font-ui)}
+.completion-icon.constant,.completion-icon.directive{color:var(--code-number)}
+.completion-name,.completion-detail{overflow:hidden;text-overflow:ellipsis}
+.completion-name{flex:none;max-width:calc(100% - 26px)}
+.completion-match{font-weight:700;color:var(--accent)}
+.completion-detail{color:var(--muted);margin-left:3px;white-space:pre}
+.completion-footer{
+  height:31px;display:flex;align-items:center;gap:6px;padding:0 10px;background:var(--surface-raised);
+  color:var(--muted);font:12px var(--font-ui);border-top:1px solid var(--line)}
+.completion-keys{display:flex;gap:4px;align-items:center}
+.completion-keys kbd{font-size:11px;line-height:16px;min-width:17px;text-align:center;border-radius:4px;padding:0 3px;background:var(--surface);border:1px solid var(--line-strong);color:var(--ink)}
+.completion-keys kbd:nth-child(n+3){margin-left:7px}
+#completionCount{margin-left:auto;font-variant-numeric:tabular-nums}
+.completion-tap{display:none}
+.completion-ghost{
+  position:absolute;z-index:5;overflow:hidden;white-space:pre;font:inherit;
+  color:color-mix(in srgb,var(--muted) 70%,transparent);pointer-events:none;user-select:none;-webkit-user-select:none}
+.completion-ghost:not([data-tail=""]){background:var(--active-line);clip-path:inset(0 0 0 2px)}
+.completion-ghost::after{content:attr(data-tail);color:var(--code)}
+#parameterHint{padding:6px 10px;pointer-events:none;max-height:5.5em;overflow-wrap:anywhere}
+@container (max-width:285px){.completion-keys{font-size:0;gap:2px}}
+@media (pointer:coarse){
+  #completionMenu{--row-height:42px;font-size:14px}
+  .completion-keys{display:none}
+  .completion-tap{display:block}
+}
+
 .compile-error-line{background:color-mix(in srgb,var(--error) 18%,transparent)}
 .compile-error-gutter{color:var(--error)!important;box-shadow:inset 3px 0 var(--error)}
 .compile-error-gutter .CodeMirror-linenumber{color:var(--error)!important;font-weight:700}

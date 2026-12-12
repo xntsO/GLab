@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>GL Lab editor completion checks</title>
+<pre id="result">Running…</pre>
+<script type="module">
+import {glCalls, glConstants} from '../dist/gl-symbols.js';
+import {matchEntries, sourceEntries} from '../dist/completion-data.js';
+
+const result = document.getElementById('result');
+let count = 0;
+function check(value, label) {
+  if (!value) throw Error(label);
+  count++;
+}
+const frame = document.createElement('iframe');
+frame.width = '1100';
+frame.height = '720';
+frame.title = 'GL Lab editor';
+try {
+  check(!Object.keys(localStorage).some(key => /^gllab:(draft|version):/.test(key)),
+    'Run this test on a fresh localhost port to protect existing work.');
+  const matches = prefix => matchEntries({prefix, before:'', isCpp:true, local:[]});
+  const all = matches('GL');
+  const functions = all.filter(item => item.kind === 'function').map(item => item.name);
+  check(functions.length === new Set(functions).size, 'No duplicate functions');
+  check(glCalls.length > 800 && glCalls.every(call => functions.includes(call.split('(')[0])), 'All library functions reachable');
+  check(glConstants.length > 1000 && glConstants.every(id => all.some(item => item.name === id)), 'All constants reachable');
+  check(matches('gLvEr').every(item => item.name.toLowerCase().startsWith('glver')), 'Case-insensitive prefix only');
+  check(matches('glVertex2')[0].name === 'glVertex2f', 'Common lab calls first');
+  check(matches('gluLook')[0].name === 'gluLookAt' && matches('glfwCre')[0].name === 'glfwCreateWindow', 'GLU and GLFW');
+  check(matches('glutAt')[0].name === 'glutAttachMenu' && matches('GLUT_MID')[0].name === 'GLUT_MIDDLE_BUTTON', 'GLUT menu symbols');
+  const local = sourceEntries('/* void fake() {} */\n#define SIDES 6\nstatic void drawHouse(float x, float y) {}\nint radius = 2;');
+  check(local.some(item => item.name === 'drawHouse' && item.detail === '(float x, float y)'), 'Local signature');
+  check(!local.some(item => item.name === 'fake') && local.some(item => item.name === 'radius') &&
+    local.some(item => item.name === 'SIDES'), 'Ignore comments and find variables and macros');
+
+  await new Promise(resolve => {
+    frame.onload = resolve;
+    frame.src = '../dist/';
+    document.body.append(frame);
+  });
+  const doc = frame.contentDocument, cm = doc.querySelector('.CodeMirror').CodeMirror;
+  const el = id => doc.getElementById(id);
+  const ghost = () => doc.querySelector('.completion-ghost')?.textContent;
+  const selected = () => el('completionMenu').hidden ? null : doc.querySelector('.completion-row[aria-selected=true] .completion-name')?.textContent;
+  const set = (code, at = code.length) => {
+    cm.setValue(code);
+    cm.setCursor(cm.posFromIndex(at));
+    cm.clearHistory();
+    cm.focus();
+  };
+  const type = value => cm.replaceSelection(value, 'end', '+input');
+  const press = (keyCode, shiftKey = false) => cm.getInputField().dispatchEvent(
+    new frame.contentWindow.KeyboardEvent('keydown', {keyCode, shiftKey, bubbles:true, cancelable:true}));
+  set('    ');
+  type('GL');
+  check(selected() === 'glBegin' && ghost() === 'Begin()', 'Menu and ghost for GL');
+  const cursor = cm.cursorCoords(null, 'window'), rect = el('completionMenu').getBoundingClientRect();
+  check(rect.top >= cursor.bottom && rect.left < cursor.left, 'Dropdown anchored below the word');
+  const history = cm.historySize().undo;
+  press(40);
+  check(selected() === 'glEnd' && ghost() === 'End()', 'Down changes suggestion');
+  check(cm.getValue() === '    GL' && cm.historySize().undo === history, 'Preview never changes source or undo history');
+  press(38);
+  check(selected() === 'glBegin', 'Up changes suggestion');
+  check(cm.getInputField().getAttribute('aria-activedescendant') === doc.querySelector('.completion-row[aria-selected=true]').id,
+    'Accessible selection follows the arrows');
+  press(9);
+  check(cm.getValue() === '    glBegin()' && cm.getCursor().ch === 12 && !ghost(), 'Tab accepts with caret in arguments');
+  check(!el('parameterHint').hidden && el('parameterHint').textContent === 'glBegin(mode)', 'Immediate signature');
+  type('GL');
+  check(selected() === 'GL_TRIANGLES', 'Argument context prioritizes primitives');
+  type('_POL');
+  check(selected() === 'GL_POLYGON' && ghost() === 'YGON', 'Further typing filters items');
+  press(34);
+  check(selected() && selected() !== 'GL_POLYGON', 'Page Down advances the list');
+  press(33);
+  check(selected() === 'GL_POLYGON', 'Page Up returns to the first item');
+  press(9);
+  check(cm.getValue() === '    glBegin(GL_POLYGON)', 'Keep closing parenthesis');
+  cm.undo();
+  check(cm.getValue() === '    glBegin(GL_POL)' && !ghost(), 'Undo completion in one edit');
+  cm.redo();
+  check(cm.getValue() === '    glBegin(GL_POLYGON)', 'Redo accepted completion');
+
+  set('');
+  type('glutAttachM');
+  press(33);
+  check(selected() === 'glutAttachMenu', 'Page Up on a short list is safe');
+  set('abc');
+  press(9);
+  check(cm.getValue() === 'abc    ', 'Tab inserts exactly four spaces off a tab stop');
+  set('a\nb');
+  cm.setSelection({line:0,ch:0}, {line:1,ch:1});
+  press(9);
+  check(cm.getValue() === '    a\n    b', 'Indent selected lines');
+  press(9, true);
+  check(cm.getValue() === 'a\nb', 'Shift+Tab outdents');
+  set('');
+  type('glVe');
+  press(27);
+  check(!selected() && !ghost() && cm.getValue() === 'glVe', 'Escape leaves typed text alone');
+  press(9);
+  check(cm.getValue() === 'glVe    ', 'Tab after Escape inserts spaces');
+  set('gl');
+  check(!selected(), 'Setting a document does not suggest');
+  cm.replaceSelection('Vertex', 'end', 'paste');
+  check(!selected(), 'Paste does not suggest');
+  for (const prefix of ['// ', '/* ', 'const char* s = "', "char c = '"]) {
+    set(prefix);
+    type('gl');
+    check(!selected() && !ghost(), 'No suggestions in ' + prefix);
+  }
+
+  set('gl(10, 20);', 2);
+  type('Ver');
+  press(9);
+  check(cm.getValue() === 'glVertex2f(10, 20);', 'Editing an existing call preserves arguments');
+  set('void drawHouse() {}\nglutDisplayFunc()', 'void drawHouse() {}\nglutDisplayFunc('.length);
+  type('drawH');
+  press(9);
+  check(cm.getValue().endsWith('glutDisplayFunc(drawHouse)'), 'Insert a callback without invoking it');
+  set('');
+  type('glCol');
+  press(9);
+  check(el('parameterHint').querySelector('.completion-match')?.textContent === 'red', 'First argument');
+  type('1.0f, ');
+  check(el('parameterHint').querySelector('.completion-match')?.textContent === 'green', 'Next argument');
+  set('');
+  type('#inc');
+  press(9);
+  type('GL/glu');
+  press(9);
+  check(cm.getValue() === '#include <GL/glut.h>', 'Header completion');
+  set('');
+  type('glfwCre');
+  press(9);
+  check(cm.getValue() === 'glfwCreateWindow()', 'GLFW insert');
+  set('glutInitDisplayMode()','glutInitDisplayMode('.length);
+  type('GLUT_DO');
+  press(9);
+  check(cm.getValue() === 'glutInitDisplayMode(GLUT_DOUBLE)', 'GLUT display flags');
+  set('');
+  type('gl');
+  press(38);
+  check(selected() && el('completionList').scrollTop > 0, 'Up wraps and scrolls to the last entry');
+  press(40);
+  check(selected() === 'glBegin' && el('completionList').scrollTop === 0, 'Down wraps to the first entry');
+  check(doc.querySelectorAll('.completion-row').length < 20, 'Large result sets render only the viewport');
+  doc.querySelectorAll('.completion-row')[1].click();
+  check(cm.getValue() === 'glEnd()' && cm.getCursor().ch === 7, 'Pointer selection and zero-argument caret');
+  set('');
+  type('gl');
+  cm.setCursor({line:0,ch:0});
+  check(!selected() && !ghost(), 'Cursor movement cancels');
+  set('');
+  type('gl');
+  el('findBtn').click();
+  check(!selected() && !ghost(), 'Opening search cancels');
+  el('findClose').click();
+  set('');
+  cm.setOption('mode', 'text/x-csrc');
+  type('pri');
+  press(9);
+  check(cm.getValue() === 'printf()', 'C function completion');
+  set('');
+  type('std::co');
+  check(selected() !== 'cout', 'No C++ completions in C');
+  cm.setOption('mode', 'text/x-c++src');
+  set('');
+  type('std::co');
+  press(9);
+  check(cm.getValue() === 'std::cout', 'C++ namespace completion');
+  frame.remove();
+  localStorage.removeItem('gllab:draft:v1:custom');
+  result.textContent = 'PASS ' + count;
+} catch (error) {
+  result.textContent = 'FAIL ' + error.message;
+  throw error;
+}
+</script>
+</html>

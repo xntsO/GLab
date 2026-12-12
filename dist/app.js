@@ -7,6 +7,7 @@ import {rememberVersion, setupVersions} from './versions.js?v=1';
 import {setupEditorTools, setupPlacement, insertCode, sourceColumn, suggestedEdit} from './editor-tools.js?v=1';
 import {setupInspector} from './inspector.js?v=1';
 import {setupCheck} from './setup-check.js?v=2';
+import {setupCompletions} from './editor-completion.js?v=1';
 
 const $ = id => document.getElementById(id);
 const compiler = new Compiler();
@@ -73,12 +74,13 @@ const editor = CodeMirror.fromTextArea($('source'), {
   mode:'text/x-c++src',lineNumbers:true,indentUnit:4,tabSize:4,indentWithTabs:false,
   matchBrackets:true,autoCloseBrackets:true,styleActiveLine:true,lineWrapping:false,
   extraKeys:{'Ctrl-Enter':()=>run(),'Cmd-Enter':()=>run(),'Ctrl-S':()=>downloadSource(),'Cmd-S':()=>downloadSource(),'Ctrl-/':'toggleComment','Cmd-/':'toggleComment',
-    'Tab':cm=>cm.somethingSelected()?cm.indentSelection('add'):cm.execCommand('insertSoftTab'),
+    'Tab':cm=>cm.somethingSelected()?cm.indentSelection('add'):cm.replaceSelection('    ','end','+input'),
     'Shift-Tab':cm=>cm.indentSelection('subtract')}
 });
 editor.getInputField().setAttribute('aria-label','C or C++ source code');
 const resetEditorTools=setupEditorTools(editor,toast);
 const placement=setupPlacement(editor);
+setupCompletions(editor);
 const inspector=setupInspector(text=>{
   window.dispatchEvent(new CustomEvent('gllab:view',{detail:{view:'editor'}}));
   resetEditorTools();

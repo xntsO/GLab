@@ -10,6 +10,7 @@ GLab uses Emscripten through Emception to compile C11 and C++17 to WebAssembly. 
 
 - C11 and C++17 starters for 2D drawings, 3D scenes, animation, console programs and blank files.
 - Find and replace, jump to line, clickable compiler diagnostics and reviewable fixes for common mistakes.
+- Local completions for graphics calls and constants, common C/C++ names, headers and simple declarations in the current file. Inline previews and argument hints stay out of the source.
 - A searchable OpenGL reference with editable examples, plus a canvas inspector for colors and coordinates.
 - Browser-local drafts, checkpoints, recovery of a working version, import and source downloads.
 - Desktop and mobile layouts, resizable and collapsible panels, and dark/light themes.
@@ -27,6 +28,10 @@ Choose **New** to select a starter. Click the filename to name your download. **
 | --- | --- |
 | Ctrl+Enter | Compile and run |
 | Ctrl+S | Download the current source file |
+| ↑, ↓ | Select a suggestion while the list is open. Type more letters to narrow matches |
+| Tab | Accept the highlighted suggestion, indent selected lines or insert four spaces |
+| Shift+Tab | Outdent selected lines |
+| Esc | Dismiss suggestions and parameter hints |
 | Ctrl+Space | Look up a function by name or purpose, starting with the word under the cursor |
 | Ctrl+F, Ctrl+H | Find or replace text |
 | Ctrl+G | Go to a line |
@@ -44,6 +49,12 @@ GLUT takes plain function pointers. Use a static member callback or a captureles
 ## Drag to rotate: `<GL/orbit.h>`
 
 The compiler supplies a header-only helper, `dist/emscripten/toolchain/compat/GL/orbit.h`, that works in C and C++. Add `#include <GL/orbit.h>`, call `orbitApply()` in `display()` after the camera transform and before drawing (between `glPushMatrix()`/`glPopMatrix()`), and call `orbitInstall(NULL)` in `main()`. To keep your own click handling, pass your mouse function instead: `orbitInstall(mouse)`. Left drag rotates. Right drag, or Shift + left drag, moves the scene under the pointer, including in perspective. The wheel zooms. A click without a drag still reaches your function as `GLUT_DOWN` then `GLUT_UP`. The helper takes over `glutMouseFunc` and `glutMotionFunc`; a program with its own motion callback can call `orbitMotion(x, y)` from it. Copy the header next to your program to build it outside the browser.
+
+## Editor completions
+
+Type `GL` or `gl` and select a row with the arrow keys or a tap. Calls with parameters place the caret between parentheses. Existing argument lists and GLUT callbacks are preserved. The list uses prefix matching and a lightweight local index. It does not perform C++ type inference or check that a header is included.
+
+Run `node tools/build-completions.cjs` after updating graphics libraries to regenerate `dist/gl-symbols.js` from the bundled headers, archives and JavaScript bindings. Use `--check` to detect a stale index. Open `tests/editor-completions.html` using a fresh localhost origin served from the repository root to exercise the editor.
 
 ## Run locally
 
@@ -90,6 +101,7 @@ For the additional regression pages, serve the **repository root** on a fresh lo
 
 | Test page under `tests/` | Coverage |
 | --- | --- |
+| `editor-completions.html` | Prefixes, ghost text, call arguments, arrow keys, Tab, scrolling and undo |
 | `workspace-tools.html` | Search, diagnostics, starter programs, naming, undo and recovery |
 | `workspace-navigation.html` | Navigation and draft isolation |
 | `workspace-run.html` | Setup check, live pixel sampling, confirmed edits, error recovery and Stop |

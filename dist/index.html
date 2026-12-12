@@ -26,17 +26,17 @@
   <link rel="preload" href="./vendor/fonts/atkinson-hyperlegible-mono-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="./vendor/fonts/atkinson-hyperlegible-next-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="./vendor/codemirror/codemirror-bundle.min.js?v=1" as="script">
-  <link rel="modulepreload" href="./app.js?v=16">
+  <link rel="modulepreload" href="./app.js?v=17">
   <link rel="modulepreload" href="./editor-tools.js?v=1">
   <link rel="modulepreload" href="./versions.js?v=1">
-  <link rel="modulepreload" href="./starters.js?v=1">
-  <link rel="modulepreload" href="./setup-check.js?v=1">
+  <link rel="modulepreload" href="./starters.js?v=2">
+  <link rel="modulepreload" href="./setup-check.js?v=2">
   <link rel="modulepreload" href="./inspector.js?v=1">
   <link rel="modulepreload" href="./programs.js?v=2">
-  <link rel="modulepreload" href="./emscripten-adapter.js?v=10">
-  <link rel="modulepreload" href="./emscripten-compiler.js?v=10">
+  <link rel="modulepreload" href="./emscripten-adapter.js?v=11">
+  <link rel="modulepreload" href="./emscripten-compiler.js?v=11">
   <link rel="modulepreload" href="./backup.js?v=5">
-  <link rel="modulepreload" href="./output-mirror.js?v=11">
+  <link rel="modulepreload" href="./output-mirror.js?v=12">
   <link rel="modulepreload" href="./workspace-ui.js?v=12">
   <link rel="stylesheet" href="./vendor/codemirror/codemirror.css">
   <link rel="stylesheet" href="./style.css?v=16">
@@ -190,6 +190,6 @@ The C/C++ compiler runs on your device. First use downloads about 25 MB plus the
 <label for="compilerFlags">Extra compiler arguments, as a JSON array</label><textarea id="compilerFlags" spellcheck="false" rows="3" aria-describedby="compilerFlagsHelp">[]</textarea><p class="build-note" id="compilerFlagsHelp">For example, <code>["-O2"]</code> enables optimization. The workspace supplies the output filename and runtime settings.</p><h3 class="dialog-section">Compiled build</h3><button id="exportBuildBtn" class="outline-button" disabled>Download compiled JS and Wasm</button><p class="build-note">Downloads the last successful build. Keep its files together and load the generated module from a web page served over HTTP or HTTPS.</p><a class="guide-link" href="./compatibility" target="_blank" rel="noopener">Read compatibility and limitations</a></dialog>
 <div id="toast" role="status" hidden></div>
 <script src="./vendor/codemirror/codemirror-bundle.min.js?v=1"></script>
-<script type="module" src="./app.js?v=16"></script>
+<script type="module" src="./app.js?v=17"></script>
 <script type="module" src="./workspace-ui.js?v=12"></script>
 </body></html>

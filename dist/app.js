@@ -1,12 +1,12 @@
 import {snake, starter} from './programs.js?v=2';
-import {Compiler, Runner, bindCanvasInput} from './emscripten-adapter.js?v=10';
+import {Compiler, Runner, bindCanvasInput} from './emscripten-adapter.js?v=11';
 import {snapshot, sameSnapshot, validSnapshot, needsBackup, copySource} from './backup.js?v=5';
-import {OutputMirror} from './output-mirror.js?v=11';
-import {isStarter, newSource, readStarter} from './starters.js?v=1';
+import {OutputMirror} from './output-mirror.js?v=12';
+import {isStarter, newSource, readStarter} from './starters.js?v=2';
 import {rememberVersion, setupVersions} from './versions.js?v=1';
 import {setupEditorTools, setupPlacement, insertCode, sourceColumn, suggestedEdit} from './editor-tools.js?v=1';
 import {setupInspector} from './inspector.js?v=1';
-import {setupCheck} from './setup-check.js?v=1';
+import {setupCheck} from './setup-check.js?v=2';
 
 const $ = id => document.getElementById(id);
 const compiler = new Compiler();

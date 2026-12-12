@@ -5,35 +5,42 @@
 <pre id="result">Running…</pre>
 <script type="module">
 // Run on a fresh localhost port. This deliberately uses the real compiler.
-import {Compiler} from '../dist/emscripten-compiler.js?v=10';
-import {isStarter, newSource, readStarter} from '../dist/starters.js?v=1';
+import {Compiler} from '../dist/emscripten-compiler.js?v=11';
+import {isStarter, newSource, readStarter} from '../dist/starters.js?v=2';
 const result = document.getElementById('result');
-const compiler = new Compiler();
+let compiler;
 const signal = new AbortController().signal;
 const log = [];
 function check(ok, message) { if (!ok) throw new Error(message); }
 
 try {
   let firstKey;
-  for (const language of ['cpp', 'c']) {
-    for (const kind of ['2d','3d','animation','console']) {
-      const source = newSource(kind, language);
-      check(isStarter(source,language) && !isStarter(source+' ',language), 'Source matching failed.');
-      const fresh = await compiler.compile(source,{language});
-      check(fresh.cacheKey && !fresh.stats?.cacheHit, 'Use a fresh localhost port for each run.');
-      if (kind === '2d') check(fresh.stats?.fastTimings?.bundledRecipe, 'Graphics settings did not match ' + language);
-      firstKey ??= fresh.cacheKey;
-      const shipped = await readStarter(fresh.cacheKey, signal);
-      check(shipped?.length === 2, 'Starter unavailable for ' + kind + ' ' + language);
-      for (const {path, bytes} of shipped) {
-        const built = fresh.artifact.files.find(file => file.path === path)?.bytes;
-        check(built?.length === bytes.length && bytes.every((b,i) => b === built[i]),
-          kind + ' ' + language + ' ' + path + ' differs from the live compiler.');
+  for (const nativeI64 of [true,false]) {
+    compiler = new Compiler({nativeI64});
+    check(compiler.nativeI64 === nativeI64,'Run the comparison on a browser with native i64 support.');
+    for (const language of ['cpp', 'c']) {
+      for (const kind of ['2d','3d','animation','console']) {
+        if (!nativeI64 && kind === 'console') continue;
+        const source = newSource(kind, language);
+        check(isStarter(source,language) && !isStarter(source+' ',language), 'Source matching failed.');
+        const fresh = await compiler.compile(source,{language});
+        check(fresh.cacheKey && !fresh.stats?.cacheHit, 'Use a fresh localhost port for each run.');
+        if (kind === '2d') check(fresh.stats?.fastTimings?.bundledRecipe, 'Graphics settings did not match ' + language);
+        firstKey ??= fresh.cacheKey;
+        const shipped = await readStarter(fresh.cacheKey, signal);
+        check(shipped?.length === 2, 'Starter unavailable for ' + kind + ' ' + language);
+        for (const {path, bytes} of shipped) {
+          const built = fresh.artifact.files.find(file => file.path === path)?.bytes;
+          check(built?.length === bytes.length && bytes.every((b,i) => b === built[i]),
+            kind + ' ' + language + ' ' + path + ' differs from the live compiler.');
+        }
+        log.push(kind + ' ' + language + (nativeI64 && kind !== 'console' ? ' native' : ' legacy') + ' matches byte for byte.');
+        result.textContent = log.join('\n');
       }
-      log.push(kind + ' ' + language + ' matches byte for byte.');
-      result.textContent = log.join('\n');
     }
+    compiler.stop();
   }
+  compiler = new Compiler();
   const originalFetch = window.fetch;
   try {
     let requested = false;
@@ -63,7 +70,7 @@ try {
   result.textContent = log.join('\n') + '\nFAIL ' + error.message;
   throw error;
 } finally {
-  compiler.stop();
+  compiler?.stop();
 }
 </script>
 </html>

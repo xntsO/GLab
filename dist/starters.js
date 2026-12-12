@@ -112,7 +112,7 @@ export async function readStarter(cacheKey, signal) {
       if (!response.ok) throw new Error('Starter unavailable');
       return response;
     };
-    const manifest = await (await get('manifest.json?v=1')).json();
+    const manifest = await (await get('manifest.json?v=2')).json();
     const digest = manifest[cacheKey];
     if (!/^[a-f0-9]{64}$/.test(digest)) return null;
     const response = await get(digest.slice(0, 20) + '.gz');

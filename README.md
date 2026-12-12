@@ -37,7 +37,7 @@ After running a drawing, choose **Inspect**. Click or tap to pin a point. The ar
 
 ## C++ and game classes
 
-C++17 supports classes, inheritance and virtual interfaces, RTTI, templates, STL containers, smart pointers, moves and lambdas. C++ builds enable `-fexceptions` during compilation and linking so `try`/`catch`, stack unwinding and standard-library exceptions work. This uses Emscripten's JavaScript exception handling and the bundled libc++/libc++abi variants. It adds code size and call overhead; it does not require native Wasm exception support. C builds keep their existing flags. Advanced build arguments can override this default, for example `-fno-exceptions` for code that does not throw or catch.
+C++17 supports classes, inheritance and virtual interfaces, RTTI, templates, STL containers, smart pointers, moves and lambdas. C++ builds enable `-fexceptions` during compilation and linking so `try`/`catch`, stack unwinding and standard-library exceptions work. This uses Emscripten's JavaScript exception handling and the bundled libc++/libc++abi variants. It adds code size and call overhead; it does not require native Wasm exception support. C builds omit C++ exception handling. Advanced build arguments can override this default, for example `-fno-exceptions` for code that does not throw or catch.
 
 GLUT takes plain function pointers. Use a static member callback or a captureless lambda that forwards to a static/global `Game` instance. A capturing lambda or non-static member function cannot be passed directly. Keep callback state alive after `glutMainLoop()`, which does not return in the browser. Global and local static constructors run normally; their destructors run on normal console-program exit. GLUT keeps the runtime alive, so `std::exit` in a GLUT callback does not run static destructors or stop the loop. Use `emscripten_force_exit(0)` from `<emscripten.h>` when a true runtime shutdown and static cleanup are required. Neither exit function unwinds automatic objects in `main`; the editor's Stop discards the sandbox without C++ cleanup. Release resources explicitly before stopping if cleanup matters. See the [callback example and limitations](dist/compatibility.html).
 
@@ -95,11 +95,14 @@ For the additional regression pages, serve the **repository root** on a fresh lo
 | `workspace-run.html` | Setup check, live pixel sampling, confirmed edits, error recovery and Stop |
 | `compiler-performance-regression.html` | Initialization retry, archive unpacking, editor builds, header caching, diagnostics, eviction and recovery after Stop |
 | `upgrade-while-open.html` | Building with a previous database version held open and resuming persistent writes |
-| `starter-builds.html` | Byte-for-byte comparison of the eight shipped starters to fresh compiler output, including fallback on mismatch |
+| `starter-builds.html` | Byte-for-byte comparison of all 14 shipped builds with fresh compiler output and fallback on mismatch |
+| `graphics-i64.html` | Native and compatibility builds with precise 64-bit integers, C++ exceptions, clock access and GLUT display callbacks |
 
 ### Regenerate the optional starter builds
 
 The editor can run a bundled build for an unchanged starter with default options. Its key covers the source, language, build arguments and compiler cache version. If the source or options change, the editor looks for that exact build or compiles it locally. Unavailable or damaged starter files fall back to the regular compiler.
+
+The default graphics build uses native WebAssembly 64-bit integers on browsers that can pass them to JavaScript via BigInt. This allows the pinned Emscripten driver to skip a conversion pass. Console programs, extra build arguments, explicit Emscripten JS hooks and browsers without native support retain the previous defaults. To explicitly request compatibility mode, use `["-sWASM_BIGINT=0"]` in Build options. Both modes have their own compiler keys and graphics starter builds. Each browser downloads only the build it needs.
 
 For a first custom graphics build, the compiler can reuse tool arguments recorded in `dist/emscripten/toolchain/graphics-recipes.json`. Reuse requires the same language, headers, libraries, SDK and flags. The compiler still compiles and links your own source. The regeneration script below also rebuilds these settings with the bundled configurations disabled.
 

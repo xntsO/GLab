@@ -1,4 +1,4 @@
-export {Compiler} from './emscripten-compiler.js?v=10';
+export {Compiler} from './emscripten-compiler.js?v=11';
 
 const runtimeUrl = new URL('./emscripten/runtime/program-frame.js?v=4', import.meta.url).href;
 let runtimeSource = null;

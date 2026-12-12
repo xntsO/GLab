@@ -1,4 +1,4 @@
-import {createCompiler} from './emscripten/toolchain/compiler-client.js?v=10';
+import {createCompiler} from './emscripten/toolchain/compiler-client.js?v=11';
 import {installGL4ES, gl4esLinkArguments} from './emscripten/runtime/build-gl4es.js?v=2';
 import {installLegacyGL, legacyGLLinkArguments} from './emscripten/toolchain/legacy-gl.js?v=6';
 
@@ -310,9 +310,19 @@ function putIdbCache(key, entry) {
   return idbWriteQueue;
 }
 
+// Check the JS/Wasm boundary, since BigInt alone doesn't guarantee i64 support.
+function supportsNativeI64() {
+  try {
+    if (typeof BigInt64Array !== 'function' || typeof BigUint64Array !== 'function') return false;
+    const value = BigInt(1);
+    return new WebAssembly.Global({value:'i64'},value).value === value;
+  } catch { return false; }
+}
+
 /** Compile the editor's original source with the browser Emscripten toolchain. */
 export class Compiler {
-  constructor() {
+  constructor({nativeI64=true}={}) {
+    this.nativeI64=nativeI64 && supportsNativeI64();
     this.ready=false; this.initializing=null; this.onProgress=()=>{};
     this.graphicsInstalled=false; this.graphicsInstalling=null;
     this.lifetime=new AbortController();
@@ -379,7 +389,13 @@ export class Compiler {
     const graphics=/#\s*include\s*[<"](?:(?:GL|GLFW|GLUT|OpenGL)\/|gl4es|(?:free)?glut(?:_ext)?\.h[>"])|\b(?:glut|glfw|glBegin|initialize_gl4es)\w*\s*\(/i.test(source);
     // em++ must enable catching during both compilation and linking. The pinned
     // SDK ships the JS exception libraries; C keeps its existing configuration.
-    const flags=['-O0',...(language==='cpp'?['-fexceptions']:[]),...args,'-I'+compatibilityDirectory,...(graphics?[...gl4esLinkArguments,...legacyGLLinkArguments]:[]),...runtimeArgs];
+    // Let the SDK skip splitting i64 into pairs of JS numbers for normal GL
+    // programs. Preserve the original ABI for custom JS hooks and build options.
+    const nativeI64=this.nativeI64 && graphics && !args.length &&
+      !/\b(?:EM_(?:ASM\w*|JS|ASYNC_JS)|emscripten_asm_const\w*|EMSCRIPTEN_KEEPALIVE)\b/.test(source);
+    const flags=['-O0',...(language==='cpp'?['-fexceptions']:[]),
+      ...(nativeI64?['-sWASM_BIGINT=1']:[]),...args,'-I'+compatibilityDirectory,
+      ...(graphics?[...gl4esLinkArguments,...legacyGLLinkArguments]:[]),...runtimeArgs];
 
     // Check compiled artifact cache (in-memory LRU -> persistent IndexedDB) before running Emscripten!
     const cacheKey=await computeCacheKey(language,source,flags);

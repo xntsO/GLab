@@ -1,4 +1,4 @@
-import {Runner} from './emscripten-adapter.js?v=10';
+import {Runner} from './emscripten-adapter.js?v=11';
 import {starter} from './programs.js?v=2';
 
 // Use the editor's worker so the tested headers and build settings remain

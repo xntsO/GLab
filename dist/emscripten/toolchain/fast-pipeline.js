@@ -758,7 +758,7 @@
     if (s.ASYNCIFY || s.MEMORY64 || s.MINIMAL_RUNTIME || s.USE_PTHREADS) return false;
     if (s.SINGLE_FILE || s.STANDALONE_WASM || s.WASM2JS) return false;
     if (s.GENERATE_SOURCE_MAP || s.AUTODEBUG || s.SAFE_HEAP) return false;
-    if (s.WASM_BIGINT || s.DYNCALLS) return false;
+    if (s.DYNCALLS) return false;
     if (!s.WASM) return false;
     return true;
   }
@@ -782,6 +782,7 @@
       Array.isArray(r.ldArgv) &&
       Array.isArray(r.finalizeArgv) &&
       r.baseSettings && typeof r.baseSettings === 'object' &&
+      (r.finalizeArgv.length > 0 || r.baseSettings.WASM_BIGINT) &&
       Array.isArray(r.staticDefaultLibFuncs) &&
       Array.isArray(r.staticExportedFunctions) &&
       typeof r.jsPrefix === 'string' &&
@@ -882,7 +883,7 @@
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 1800);
     try {
-      const response = await fetch('./graphics-recipes.json?v=1', {signal:controller.signal});
+      const response = await fetch('./graphics-recipes.json?v=2', {signal:controller.signal});
       if (!response.ok) return [];
       const entries = await response.json();
       return Array.isArray(entries) ? entries : [];
@@ -890,8 +891,8 @@
     finally { clearTimeout(timeout); }
   }
 
-  // These settings were recorded by the full compiler from the two stock
-  // graphics builds. Changed flags, headers, libraries or SDK skip them.
+  // The full compiler recorded both i64 modes for each graphics language.
+  // Changed flags, headers, libraries or SDK skip the bundled settings.
   // Every source still goes through Clang, linking and module generation.
   async function bundledRecipe(key, options) {
     const miss = {recipe:null, hydrated:false};
@@ -1019,6 +1020,12 @@
           if (this.baseSettings) { this.disqualified = true; return; }
           try {
             this.baseSettings = JSON.parse(fs.readFile(argv[2], { encoding: 'utf8' }));
+            // With native i64, emcc can go straight from wasm-ld to compiler.js.
+            // Only record that path when the full driver actually took it.
+            if (this.ldArgv && !this.finalizeArgv && this.baseSettings.WASM_BIGINT && fs.exists(this.wasmPath)) {
+              this.finalizeArgv = [];
+              this.postMetadata = extractMetadata(fs.readFile(this.wasmPath, { encoding: 'binary' }));
+            }
             if (this.preMetadata && fs.exists(this.wasmPath)) {
               const postMeta = JSON.parse(JSON.stringify(this.preMetadata));
               updateMetadata(fs.readFile(this.wasmPath, { encoding: 'binary' }), postMeta);
@@ -1257,20 +1264,20 @@
       const metadata = extractMetadata(preWasmBytes);
       timings.preMetaMs = +(performance.now() - t0).toFixed(1);
 
-      // --- Step 4: wasm-emscripten-finalize ---
-      t0 = performance.now();
-      const finalizeArgv = recipe.finalizeArgv.map(a => a === '__WASM__' ? wasmPath : a);
-      const finRes = execToolDirect(engine, finalizeArgv, '/working');
-      timings.finalizeMs = +(performance.now() - t0).toFixed(1);
-      if (finRes.returncode !== 0 || !fs.exists(wasmPath)) {
+      // --- Steps 4–5: replay the driver's finalizer and refresh its metadata ---
+      timings.finalizeMs = timings.postMetaMs = 0;
+      if (recipe.finalizeArgv.length) {
+        t0 = performance.now();
+        const finalizeArgv = recipe.finalizeArgv.map(a => a === '__WASM__' ? wasmPath : a);
+        const finRes = execToolDirect(engine, finalizeArgv, '/working');
+        timings.finalizeMs = +(performance.now() - t0).toFixed(1);
+        if (finRes.returncode !== 0 || !fs.exists(wasmPath)) return cleanupAndFallback();
+        t0 = performance.now();
+        updateMetadata(fs.readFile(wasmPath, { encoding: 'binary' }), metadata);
+        timings.postMetaMs = +(performance.now() - t0).toFixed(1);
+      } else if (!recipe.baseSettings.WASM_BIGINT) {
         return cleanupAndFallback();
       }
-
-      // --- Step 5: Update metadata from post-finalize Wasm ---
-      t0 = performance.now();
-      const postWasmBytes = fs.readFile(wasmPath, { encoding: 'binary' });
-      updateMetadata(postWasmBytes, metadata);
-      timings.postMetaMs = +(performance.now() - t0).toFixed(1);
 
       // --- Step 6: Native V8 compiler.js + JS glue assembly ---
       t0 = performance.now();

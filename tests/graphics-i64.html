@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Graphics compilation and i64 compatibility</title>
+<pre id="result">Running…</pre>
+<canvas id="canvas" width="128" height="128"></canvas>
+<script type="module">
+import {Compiler, Runner} from '../dist/emscripten-adapter.js?v=11';
+
+const result = document.getElementById('result');
+const canvas = document.getElementById('canvas');
+const log = [];
+const check = (ok,message) => { if (!ok) throw new Error(message); };
+const source = String.raw`#include <GL/glut.h>
+#include <stdio.h>
+#include <time.h>
+static long long transform(long long n) {
+#ifdef __cplusplus
+  if (n < 0) throw -n;
+#endif
+  return n;
+}
+static void display(void) {
+  long long (*volatile call)(long long) = transform;
+  volatile long long n = 9007199254740993LL;
+#ifdef __cplusplus
+  try { n = call(-n); } catch (long long value) { n = value; }
+#endif
+  printf("value=%lld,timeOk=%d\n", call(n), time(NULL) > 0);
+  fflush(stdout);
+  glClearColor(0, 1, 0, 1);
+  glClear(GL_COLOR_BUFFER_BIT);
+  glFlush();
+}
+int main(int argc, char **argv) {
+  glutInit(&argc,argv);
+  glutInitWindowSize(128,128);
+  glutCreateWindow("i64");
+  glutDisplayFunc(display);
+  glutMainLoop();
+  return 0;
+}
+`;
+
+async function verify(compiler,language,native,args=[],code=source) {
+  const built = await compiler.compile(code,{language,args,rebuild:true});
+  const timings = built.stats.fastTimings;
+  check(built.command.includes('-sWASM_BIGINT=1') === native, 'Unexpected i64 option');
+  if (!args.length) {
+    check(built.stats.usedFastPath && timings, 'No verified graphics configuration');
+    check(native ? timings.finalizeMs === 0 && timings.postMetaMs === 0 : timings.finalizeMs > 0,
+      'Unexpected finalizer timing ' + timings.finalizeMs);
+  }
+  let output = '', frames = 0, failed = '';
+  const runner = new Runner(canvas,{
+    stdout: line => output += line,
+    onError: error => failed = String(error),
+    onFrame: () => frames++
+  });
+  try {
+    await runner.run(built.artifact);
+    const end = performance.now() + 12000;
+    while (performance.now()<end && !failed && (!frames || !output.includes('value='))) {
+      await new Promise(resolve => setTimeout(resolve,40));
+    }
+    check(!failed, failed);
+    check(output.includes('value=9007199254740993,timeOk=1'), 'Unexpected 64-bit or clock value ' + output);
+    const pixel = canvas.getContext('2d').getImageData(64,64,1,1).data;
+    check(frames && pixel.join(',') === '0,255,0,255', 'Display callback failed ' + pixel);
+    log.push([language,native ? 'native' : 'compatibility',...args,'passed'].join(' '));
+    result.textContent = log.join('\n');
+    return built.cacheKey;
+  } finally { runner.stop(); }
+}
+
+let compiler;
+try {
+  compiler = new Compiler();
+  check(compiler.nativeI64,'This comparison requires native Wasm i64 support.');
+  const keys = {};
+  for (const language of ['cpp','c']) keys[language] = await verify(compiler,language,true);
+  await verify(compiler,'cpp',false,['-sWASM_BIGINT=0']);
+  const custom = '#include <emscripten.h>\nEM_JS(void, custom, (), {});\n' + source;
+  await verify(compiler,'c',false,[],custom);
+  compiler.stop();
+  // Model a JS environment that lacks typed i64 arrays. Restore the host
+  // immediately so that the real fallback program runs in the same browser.
+  const descriptor = Object.getOwnPropertyDescriptor(window,'BigInt64Array');
+  try {
+    Object.defineProperty(window,'BigInt64Array',{configurable:true,value:undefined});
+    compiler = new Compiler();
+  } finally { Object.defineProperty(window,'BigInt64Array',descriptor); }
+  check(!compiler.nativeI64, 'Compatibility mode was not selected');
+  for (const language of ['cpp','c']) {
+    const key = await verify(compiler,language,false);
+    check(key && key !== keys[language], 'Both modes shared a compiler cache entry');
+  }
+  result.textContent = log.join('\n') + '\nPASS';
+} catch (error) {
+  result.textContent = log.join('\n') + '\nFAIL ' + error.message;
+  throw error;
+} finally { compiler?.stop(); }
+</script>
+</html>

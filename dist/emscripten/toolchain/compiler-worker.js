@@ -3,7 +3,7 @@ importScripts(
   './emception.worker.bundle.worker.js',
   './native-js-compiler.js?v=10',
   './pch-cache.js?v=10',
-  './fast-pipeline.js?v=10'
+  './fast-pipeline.js?v=11'
 );
 
 (function () {

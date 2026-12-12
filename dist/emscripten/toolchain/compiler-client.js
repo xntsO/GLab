@@ -1,5 +1,5 @@
 /** Real browser-side Emscripten, using the vendored upstream Emception worker. */
-const WORKER_SCRIPT = './compiler-worker.js?v=10';
+const WORKER_SCRIPT = './compiler-worker.js?v=11';
 
 export function createCompiler({ onLog = () => {}, onReset = () => {} } = {}) {
   let worker;
